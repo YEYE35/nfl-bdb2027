@@ -73,8 +73,15 @@ class CompositeScore:
             for y in np.unique(self.year):
                 cell = in_pos & (self.year == y)
                 cell_fit = cell & is_fit
-                # 학습 선수가 부족한 소규모 셀이나 미관측 연도(LOGO)에서도 검증·테스트 선수가 참조분포에 섞이지 않도록 학습 포지션 분포로 대체
-                ref = cell_fit if cell_fit.sum() >= MIN_COHORT else fallback_ref
+                # 1) 충분한 학습 표본(>=5): 동일 (포지션×연도) 학습 분포
+                # 2) LOGO 미관측 연도(cell_fit == 0): 학습 선수가 전혀 없으므로 평가 연도 내부 코호트 백분위 유지(학습 누수 0)
+                # 3) CV/Test 소규모 셀(0 < cell_fit < 5): 검증·테스트 혼입 차단을 위해 동일 포지션 학습 분포로 대체
+                if cell_fit.sum() >= MIN_COHORT:
+                    ref = cell_fit
+                elif cell_fit.sum() == 0:
+                    ref = cell
+                else:
+                    ref = fallback_ref
                 for k in range(usage.shape[1]):
                     usage[cell, k] = _percentile(self.usage[cell, k], self.usage[ref, k])
             for k in range(kpi.shape[1]):
