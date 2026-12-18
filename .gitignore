@@ -103,4 +103,7 @@ tmp/
 temp/
 Claude outputs/
 docs/
+docs_sec/
+docs_first/
+docs_repo/
 GEMINI.md
