@@ -106,27 +106,27 @@ def load_inputs() -> dict[str, object]:
     return inputs | {"score": zp.CompositeScore(inputs)}
 
 
-def _fold(inputs: dict, maker: zl.FoldMaker, target: str, tr: np.ndarray, va: np.ndarray) -> dict[str, np.ndarray]:
-    """한 폴드의 선수별 제곱 오차. '포지션 평균'은 컴바인과 나이를 쓰지 않은 값이다."""
-    pos, everyone = inputs["score"].pos, np.arange(len(inputs["score"].pos))
+def _fold(inputs: dict, maker: zl.FoldMaker, target: str, tr: np.ndarray, va: np.ndarray, grouping: str = "position") -> dict[str, np.ndarray]:
+    """한 폴드의 선수별 제곱 오차. '묶음 평균'은 컴바인과 나이를 쓰지 않은 값이다."""
+    everyone = np.arange(len(inputs["score"].pos))
     y = inputs["score"](np.setdiff1d(everyone, va))["composite"] if target == "composite" else inputs["y"][target]
-    _, X = maker(va, "position")
-    my, my_new = zl._group_center(y[tr][:, None], pos[tr], pos[va])
-    mx, mx_new = zl._group_center(X[tr], pos[tr], pos[va])
+    g, X = maker(va, grouping)
+    my, my_new = zl._group_center(y[tr][:, None], g[tr], g[va])
+    mx, mx_new = zl._group_center(X[tr], g[tr], g[va])
     pred = fit_predict(X[tr] - mx, y[tr] - my[:, 0], X[va] - mx_new, list(MODELS))
-    return {"총": (y[va] - y[tr].mean()) ** 2, "포지션 평균": (y[va] - my_new[:, 0]) ** 2} | {k: (y[va] - p - my_new[:, 0]) ** 2 for k, p in pred.items()}
+    return {"총": (y[va] - y[tr].mean()) ** 2, "묶음 평균": (y[va] - my_new[:, 0]) ** 2} | {k: (y[va] - p - my_new[:, 0]) ** 2 for k, p in pred.items()}
 
 
-def compare_models(inputs: dict) -> pd.DataFrame:
-    """맞힐 값 × 입력 × 검증 × 모델. 판정은 같은 폴드(남은 연도는 같은 선수)에서 Ridge와 짝지은 차이로 한다."""
+def compare_models(inputs: dict, grouping: str = "position") -> pd.DataFrame:
+    """맞힐 값 × 입력 × 검증 × 모델. grouping="archetype"이면 포지션 안의 유형 평균을 뺀다. 판정은 같은 폴드(남은 연도는 같은 선수)에서 Ridge와 짝지은 차이로 한다."""
     train = inputs["train"]
     jobs = [("composite", name, cols, kind) for name, cols in zp.INPUTS.items() for kind in ("cv", "year")] + [(t, BOTH, zp.INPUTS[BOTH], "cv") for t in Y_TARGETS]
     rows = []
     for target, label, cols, kind in jobs:
         use = np.arange(len(train)) if target == "composite" else np.flatnonzero(np.isfinite(inputs["y"][target]))
         maker = zl.FoldMaker(train, cols)
-        parts = Parallel(n_jobs=-1)(delayed(_fold)(inputs, maker, target, a, b) for a, b in zp._splits(inputs, use, kind))
-        sst, group = (sum(p[k].sum() for p in parts) for k in ("총", "포지션 평균"))
+        parts = Parallel(n_jobs=-1)(delayed(_fold)(inputs, maker, target, a, b, grouping) for a, b in zp._splits(inputs, use, kind))
+        sst, group = (sum(p[k].sum() for p in parts) for k in ("총", "묶음 평균"))
         for name in MODELS:
             if kind == "year":
                 d = np.concatenate([p["Ridge"] - p[name] for p in parts]) / (sst / len(use))
@@ -287,7 +287,7 @@ def plot_robust_slopes(tab: pd.DataFrame, save: bool = True):
     return fig
 
 
-TABLES = ("models", "validation_curve", "robust_slopes", "downweighted")
+TABLES = ("models", "models_by_type", "validation_curve", "robust_slopes", "downweighted")
 
 
 def run_model_compare(save: bool = True) -> dict[str, object]:
@@ -296,6 +296,7 @@ def run_model_compare(save: bool = True) -> dict[str, object]:
     out = dict(load_inputs())
     out["models"] = compare_models(out)
     print(f"[확인된 결과] 주 모델 (D56): {choose_main_model(out['models'])}", flush=True)
+    out["models_by_type"] = compare_models(out, "archetype")      # 포지션 안의 유형으로 묶어도 같은 결론인지 확인 (eda.md 6.13)
     out["validation_curve"] = validation_curve(out)
     out["robust_slopes"], out["downweighted"] = robust_slopes(out)
     if save:

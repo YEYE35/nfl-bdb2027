@@ -4,8 +4,8 @@
 산출:
 - reports/tables/5_*.csv, reports/figures/5_*.png : FPCA·k 선택·아키타입 해석
 
-포지션과 비교할 아키타입은 `archetype_groups.py`(Stage 10)에서 만든다. 여기의 라벨은 포지션 안에서 나눈 것이라
-Stage 6·7의 군집 특징 실험(`ArchetypeFeaturizer`)에만 쓴다. 2026-12-18에 뒤 단계에서 쓰지 않는 DBSCAN, 2차원 임베딩 4종,
+여기서 포지션 안을 둘로 나눈 유형이 11번부터 쓰는 아키타입이다(`within_position_types`, eda.md 6.13). Stage 6·7의 군집 특징
+실험(`ArchetypeFeaturizer`)에도 같은 모델을 쓴다. 2026-12-18에 뒤 단계에서 쓰지 않는 DBSCAN, 2차원 임베딩 4종,
 이상치 보고(Isolation Forest · GMM · LOF), 라벨 저장을 뺐다.
 
 절대 규칙:
@@ -464,6 +464,29 @@ class _quiet:
 # =====================================================================
 # [단계: 아키타입 해석] 군집 × 드래프트 티어 · 주전 여부 · 경기 속도 (Train만)
 # =====================================================================
+K_BY_POSITION = {p: 2 for p in POSITIONS}      # Stage 5에서 실루엣으로 고른 개수 (D66)
+
+
+def within_position_types(train: pd.DataFrame, pool: np.ndarray, n_boot: int = 0) -> tuple[np.ndarray, np.ndarray, PositionArchetypeModel]:
+    """11번부터 쓰는 아키타입. `pool` 선수로만 학습한 유형 라벨과, 같은 인원 비율로 체중만으로 나눈 기준선 라벨 (D71·D73).
+
+    라벨은 "포지션-유형" 꼴이다(예: DL-A1). 앞부분이 포지션이라 묶음 평균을 포지션 쪽으로 당길 때 쓴다(D72).
+    """
+    with _quiet():
+        model = PositionArchetypeModel(K_BY_POSITION, n_boot=n_boot).fit(train.iloc[pool])
+        label = model.transform(train)["archetype"].to_numpy(str)
+    pos, w = train["combine_position"].to_numpy(), train["combine_weight"].to_numpy(float)
+    in_pool = np.zeros(len(train), dtype=bool)
+    in_pool[pool] = True
+    weight2 = np.empty(len(train), dtype=object)
+    for p in POSITIONS:
+        m, ref = pos == p, (pos == p) & in_pool
+        heavy = pd.Series(w[ref]).groupby(label[ref]).mean().idxmax()
+        cut = np.nanquantile(w[ref], 1 - (label[ref] == heavy).mean())
+        weight2[m] = np.where(w[m] > cut, f"{p}-무거움", f"{p}-가벼움")
+    return label, weight2.astype(str), model
+
+
 def interpret_archetypes(model: PositionArchetypeModel, train_df: pd.DataFrame) -> dict[str, pd.DataFrame]:
     """군집이 드래프트·경기 결과와 대응되는지 본다. 결과 변수는 군집 학습에 쓰지 않았다.
 

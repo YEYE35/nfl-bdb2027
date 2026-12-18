@@ -34,7 +34,8 @@ from src.modeling import z_link as zl
 from src.modeling.regression import _BLUE, _GRID, _INK, _MUTED, _ORANGE, _bh_q, _clean, _plt
 
 MAIN_MODEL = "Ridge"             # Stage 15의 D56 결과
-GROUPS = {"position": "포지션", "archetype": "아키타입", "weight3": "체중 세 등급"}
+GROUPS = {"position": "포지션", "archetype": "아키타입", "weight2": "포지션 안 체중 묶음"}
+TEST_GROUPS = {"position": "주 평가", "archetype": "보조 비교"}      # Test에서 보는 묶음 (D63·D78)
 AGE, COMBINE, BOTH = zp.INPUTS
 PICK_REFERENCE = "실제 드래프트 순번 (사후 참고)"
 UDFA_PICK = 263                  # 미지명 선수의 자리: 마지막 지명(257순위 안팎) 바로 뒤
@@ -64,10 +65,10 @@ def _fit_classifier(kind: str, X: np.ndarray, y: np.ndarray, X_new: np.ndarray) 
 
 
 def _scores(inputs: dict, makers: dict, tr: np.ndarray, va: np.ndarray, full: bool = True) -> dict[tuple, np.ndarray]:
-    """(모델, 묶음, 입력) → 새 선수의 점수. full=False면 Test에서 쓰는 것(주 모델 · 포지션)만 만든다."""
+    """(모델, 묶음, 입력) → 새 선수의 점수. full=False면 Test에서 쓰는 것(주 모델 · 포지션과 아키타입)만 만든다."""
     y, out = inputs["score"](tr), {}
     for name, maker in makers.items():
-        for g_name in GROUPS if full else ["position"]:
+        for g_name in GROUPS if full else TEST_GROUPS:
             g, X = maker(va, g_name)
             my, my_new = zl._group_center(y["composite"][tr][:, None], g[tr], g[va])
             mx, mx_new = zl._group_center(X[tr], g[tr], g[va])
@@ -167,7 +168,7 @@ def evaluate_selection(reps: list[dict], cells: np.ndarray, kind: str) -> tuple[
 
         for g in GROUPS:
             add("컴바인을 더하면 나아지는가 (주 질문)", (MAIN_MODEL, g, BOTH), (MAIN_MODEL, g, AGE))
-        for g in ("position", "weight3"):
+        for g in ("position", "weight2"):
             add("아키타입으로 묶으면 나아지는가", (MAIN_MODEL, "archetype", BOTH), (MAIN_MODEL, g, BOTH))
         for k in ("로지스틱", "RBF-SVC"):
             add("분류 모델이 나은가", (k, "position", BOTH), (MAIN_MODEL, "position", BOTH))
@@ -346,18 +347,26 @@ def check_held_out_year_unused(inputs: dict) -> bool:
 
 
 def holdout_result(inputs: dict, fit: np.ndarray, held: np.ndarray) -> pd.DataFrame:
-    """fit 선수로 학습해 held 선수 중에서 한 번 뽑는다. 묶음은 포지션, 모델은 주 모델이다 (D63)."""
+    """fit 선수로 학습해 held 선수 중에서 한 번 뽑는다. 주 평가는 포지션 묶음, 보조 비교는 아키타입이다 (D63·D78).
+
+    `minus_age`는 같은 묶음의 "나이만"과의 차이, `minus_position`은 같은 입력의 포지션 묶음과의 차이다.
+    """
     makers = {n: zl.FoldMaker(inputs["train"], c) for n, c in zp.INPUTS.items()}
     s = _scores(inputs, makers, fit, held, full=False)
     s[PICK_REFERENCE, "-", "-"] = -inputs["train"]["draft_overall_pick"].fillna(UDFA_PICK).to_numpy(float)[held]
     cells, actual = cell_names(inputs)[held], {k: v[held] for k, v in inputs["score"](fit).items()}
     label, W = actual["top_third"], _boot_weights(cells)
-    base, rows = pick_top_third(s[MAIN_MODEL, "position", AGE], cells), []
-    for (model, _, name), v in s.items():
-        picked = pick_top_third(v, cells)
-        b, d = _precision(picked, label, W), _precision(picked, label, W) - _precision(base, label, W)
-        rows.append({"model": model, "inputs": name, "n_test": len(held), "n_picked": int(picked.sum()), "base_rate": label.mean(), "precision": label[picked].mean(), "ci_low": np.percentile(b, 2.5), "ci_high": np.percentile(b, 97.5),
-                     "ap": average_precision_score(label, _rank_in_cell(v, cells)), "p_chance": _chance_p(picked, label, cells), "minus_age_only": label[picked].mean() - label[base].mean(), "minus_age_low": np.percentile(d, 2.5), "minus_age_high": np.percentile(d, 97.5)})
+    picked, rows = {k: pick_top_third(v, cells) for k, v in s.items()}, []
+    for (model, g, name), v in s.items():
+        mine = picked[model, g, name]
+        b = _precision(mine, label, W)
+        row = {"role": TEST_GROUPS.get(g, "사후 참고"), "model": model, "grouping": g, "inputs": name, "n_test": len(held), "n_picked": int(mine.sum()), "base_rate": label.mean(), "precision": label[mine].mean(), "ci_low": np.percentile(b, 2.5), "ci_high": np.percentile(b, 97.5),
+               "ap": average_precision_score(label, _rank_in_cell(v, cells)), "p_chance": _chance_p(mine, label, cells)}
+        for col, other in (("minus_age", (MAIN_MODEL, g if g in TEST_GROUPS else "position", AGE)), ("minus_position", (MAIN_MODEL, "position", name))):
+            if other in picked and other != (model, g, name):
+                d = b - _precision(picked[other], label, W)
+                row |= {col: label[mine].mean() - label[picked[other]].mean(), f"{col}_low": np.percentile(d, 2.5), f"{col}_high": np.percentile(d, 97.5)}
+        rows.append(row)
     return pd.DataFrame(rows).round(4)
 
 
@@ -389,7 +398,7 @@ _INPUT_EN = {AGE: "age only", COMBINE: "combine only", BOTH: "age + combine"}
 def plot_selection(tab: pd.DataFrame, save: bool = True):
     """남은 연도에서 뽑은 선수의 적중률. 점선은 아무나 뽑았을 때다."""
     plt = _plt()
-    d, g_en = tab[tab["check"] == "year"], {"position": "position", "archetype": "archetype", "weight3": "weight class"}
+    d, g_en = tab[tab["check"] == "year"], {"position": "position", "archetype": "type within position", "weight2": "weight split"}
     rows = [(f"{MAIN_MODEL}, {_INPUT_EN[i]} (by {g_en[g]})", (MAIN_MODEL, g, i), _BLUE) for i in zp.INPUTS for g in GROUPS]
     rows += [(f"{en}, {_INPUT_EN[i]}", (k, "position", i), _ORANGE) for k, en in (("로지스틱", "Logistic"), ("RBF-SVC", "RBF-SVC")) for i in zp.INPUTS]
     rows += [("Actual draft order (hindsight)", (PICK_REFERENCE, "-", "-"), _INK)]

@@ -1,6 +1,6 @@
 """[컴바인+경기 통합] 포지션과 아키타입 중 어디에서 컴바인 → 성과(X → Z)의 연결이 더 잘 보이는가 (Stage 11).
 
-Stage 9의 Z 후보(신뢰도를 통과한 17개)와 Stage 10의 아키타입을 받아, **같은 선수 · 같은 폴드 · 같은 X · 같은 모델(Ridge)**에서
+Stage 9의 Z 후보(신뢰도를 통과한 17개)와 Stage 5의 아키타입(포지션 안을 둘로 나눈 유형, eda.md 6.13)을 받아, **같은 선수 · 같은 폴드 · 같은 X · 같은 모델(Ridge)**에서
 묶는 방식만 바꿔 비교한다. 기준은 결과를 보기 전에 reports/eda.md 6.7(D28~D32)에 적었다.
 결측은 2026-12-18부터 **묶음과 무관하게** 채운다(D48). 묶음별 중앙값으로 채우면 묶는 방식 말고도 X가 달라져서,
 아키타입의 우위로 보였던 것의 절반 이상이 거기서 나왔다. 예전 방식은 민감도로 남긴다.
@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from sklearn.cluster import KMeans
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401  (IterativeImputer를 쓰려면 필요)
 from sklearn.impute import IterativeImputer
 from sklearn.model_selection import RepeatedStratifiedKFold
@@ -24,6 +23,7 @@ from sklearn.preprocessing import RobustScaler
 
 from src import config
 from src.features import archetype_groups as ag
+from src.features import archetypes as at
 from src.features import z_candidates as zc
 from src.features.preprocessing import WithinGroupMedianImputer, create_or_load_test_split, get_feature_columns
 from src.modeling.regression import _bh_q
@@ -34,15 +34,15 @@ X_AGE = ["draft_age"]             # 드래프트 전에 아는 값이지만 컴�
 ALPHAS = np.logspace(-2, 4, 25)
 SHRINK_K = 10                     # 묶음 평균의 가중치 = n / (n + 10)
 N_PERM = 2000
-GROUPINGS = {"position": "공식 포지션", "archetype": "아키타입"}
-REFERENCES = {"sub_position": "세부 포지션 (참고)", "archetype_k5": "아키타입 5개 (참고)", "weight3": "체중 세 등급 (참고)"}
+GROUPINGS = {"position": "공식 포지션", "archetype": "아키타입"}      # 아키타입 = 포지션 안을 둘로 나눈 유형 (D71)
+REFERENCES = {"sub_position": "세부 포지션 (참고)", "weight2": "포지션 안 체중 묶음 (참고)"}
 
 
 # =====================================================================
 # [데이터: 컴바인+경기 통합] [단계: 데이터 로딩] 앞 단계의 결과 불러오기
 # =====================================================================
 def load_inputs() -> dict[str, object]:
-    """Stage 9의 Z 표와 신뢰도 판정, Stage 10의 아키타입을 불러온다. 저장된 파일이 없으면 다시 만든다."""
+    """Stage 9의 Z 표와 신뢰도 판정, Stage 5의 아키타입을 불러온다. 저장된 파일이 없으면 다시 만든다."""
     z_path, s_path = config.PROCESSED_DIR / "z_candidates_train.parquet", config.TABLES_DIR / "9_z_candidates.csv"
     if not (z_path.exists() and s_path.exists()):
         zc.run_z_candidates(save=True)
@@ -50,11 +50,11 @@ def load_inputs() -> dict[str, object]:
     z = pd.read_parquet(z_path).set_index("nfl_id").reindex(train["nfl_id"]).reset_index(drop=True)
     summary = pd.read_csv(s_path)
     passed = summary[summary["status"].str.startswith("통과")].reset_index(drop=True)
-    labels = ag.ArchetypeAssigner().fit(train).label(train)
-    saved = config.PROCESSED_DIR / "archetype_groups_train.parquet"
+    labels = pd.Series(_group_labels(train, np.arange(len(train)), "archetype"), index=train.index, name="archetype")
+    saved = config.TABLES_DIR / "5_archetype_group_profiles.csv"
     if saved.exists():
-        old = pd.read_parquet(saved).set_index("nfl_id")["archetype"].reindex(train["nfl_id"]).to_numpy()
-        assert (old == labels.to_numpy()).all(), "저장된 Stage 10 라벨과 지금 만든 라벨이 다릅니다"
+        old = pd.read_csv(saved).set_index("archetype")["n"]
+        assert (labels.value_counts().reindex(old.index) == old).all(), "Stage 5에 저장된 유형별 인원과 지금 만든 유형이 다릅니다"
     print(f"[확인된 결과] Train {len(train)}명 | 통과한 Z {len(passed)}개 | 아키타입 {labels.value_counts().sort_index().to_dict()}")
     return {"train": train, "z": z, "passed": passed, "labels": labels}
 
@@ -63,14 +63,20 @@ def load_inputs() -> dict[str, object]:
 # [단계: 모델] 묶음 평균(수축) + 컴바인 Ridge
 # =====================================================================
 def _group_center(v: np.ndarray, g: np.ndarray, g_new: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """묶음 평균을 전체 평균 쪽으로 당긴 값. (학습 선수용, 새 선수용)을 돌려준다. 처음 보는 묶음은 전체 평균을 쓴다."""
+    """묶음 평균을 전체 평균 쪽으로 당긴 값. (학습 선수용, 새 선수용)을 돌려준다. 처음 보는 묶음은 전체 평균을 쓴다.
+
+    이름이 "포지션-유형"이면 전체 평균 대신 **그 포지션의 (당긴) 평균** 쪽으로 당긴다 (D72).
+    """
     overall = v.mean(axis=0)
     names, code = np.unique(g, return_inverse=True)
+    if any("-" in str(x) for x in names):
+        parent = lambda a: np.array([str(x).split("-")[0] for x in a])
+        overall = _group_center(v, parent(g), parent(names))[1]
     n = np.bincount(code).astype(float)
     one_hot = np.eye(len(names))[code]
     mean = one_hot.T @ v / n[:, None]
     center = overall + (n / (n + SHRINK_K))[:, None] * (mean - overall)
-    table = np.vstack([center, overall])
+    table = np.vstack([center, v.mean(axis=0)])
     pos = {name: i for i, name in enumerate(names)}
     return table[code], table[[pos.get(x, len(names)) for x in g_new]]
 
@@ -93,16 +99,18 @@ def _ridge_predict(X: np.ndarray, Y: np.ndarray, X_new: np.ndarray) -> np.ndarra
     return my + ((X_new - mx) / sx) @ Vt.T @ (best_f * UtY)
 
 
+_TYPE_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}      # 같은 학습 선수로 만든 유형은 다시 만들지 않는다
+
+
 def _group_labels(train: pd.DataFrame, pool: np.ndarray, grouping: str) -> np.ndarray:
     """전체 선수의 묶음 이름. 아키타입은 `pool`(검증 폴드를 뺀 Train 선수)로만 학습한다."""
     if grouping == "none":
         return np.full(len(train), "all")
-    if grouping == "weight3":
-        w = train[["combine_weight"]]
-        return KMeans(ag.N_ARCHETYPES, n_init=20, random_state=config.SEED).fit(w.iloc[pool]).predict(w).astype(str)
-    if grouping in ("archetype", "archetype_k5"):
-        model = ag.ArchetypeAssigner(ag.N_ARCHETYPES if grouping == "archetype" else 5).fit(train.iloc[pool])
-        return model.label(train).to_numpy()
+    if grouping in ("archetype", "weight2"):
+        key = (pool.tobytes(), int(pd.util.hash_pandas_object(train[at.ARCHETYPE_FEATURES], index=False).sum()))
+        if key not in _TYPE_CACHE:
+            _TYPE_CACHE[key] = at.within_position_types(train, pool)[:2]
+        return _TYPE_CACHE[key][0 if grouping == "archetype" else 1]
     return train["combine_position" if grouping == "position" else grouping].to_numpy()
 
 
@@ -290,7 +298,7 @@ def plot_link(long: pd.DataFrame, pairs: pd.DataFrame, save: bool = True):
         d = long[long["grouping"] == g].set_index("z")
         for c in order:
             ax.plot(d.loc[c, "r2_total"], y[c] + off, "o", ms=8, mec=color[g], mew=1.6, color=color[g] if d.loc[c, "linked"] else "white")
-        ax.plot([], [], "o", ms=8, color=color[g], label={"position": "grouped by official position", "archetype": "grouped by archetype"}[g])
+        ax.plot([], [], "o", ms=8, color=color[g], label={"position": "grouped by official position", "archetype": "grouped by type within position"}[g])
     ax.plot([], [], "o", ms=8, mec=muted, mew=1.6, color="white", label="hollow: no visible link (q ≥ 0.05)")
     p = pairs.set_index("z")
     for c in order:
@@ -305,7 +313,7 @@ def plot_link(long: pd.DataFrame, pairs: pd.DataFrame, save: bool = True):
     n = p["n"]
     ax.set_yticks([y[c] for c in order], [f"{Z_EN[c.removesuffix('_blup')]}{' (adjusted)' if c.endswith('_blup') else ''}  n={n[c]}" for c in order], color=ink)
     ax.set_xlabel("cross-validated R² (group mean + combine, same denominator)", color=muted, fontsize=9)
-    dx.set_xlabel("archetype − position, ± 2 corrected SE", color=muted, fontsize=9)
+    dx.set_xlabel("type within position − position, ± 2 corrected SE", color=muted, fontsize=9)
     ax.set_title("How well combine data predicts each outcome", loc="left", fontsize=10, color=ink)
     dx.set_title("Difference between the two groupings", loc="left", fontsize=10, color=ink)
     ax.legend(fontsize=8, frameon=False, loc="lower right")

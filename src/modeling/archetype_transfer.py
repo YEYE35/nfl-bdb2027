@@ -1,11 +1,10 @@
-"""[컴바인 → 실전 움직임 → 성과] Stage 14 — 아키타입마다 컴바인이 실전으로 이어지는 정도가 다른가.
+"""[컴바인 → 실전 움직임 → 성과] Stage 14 — 포지션 안의 유형마다 컴바인이 실전으로 이어지는 정도가 다른가.
 
-계획서(project_plan2)의 핵심 질문 "어떤 유형에서 체력장 능력이 실전으로 잘 이어지고 어디서 깎이는가"를 본다.
-규칙은 돌리기 전에 reports/eda.md 6.11(D52~D54)에 적었다.
+계획서의 핵심 질문 "어떤 유형에서 체력장 능력이 실전으로 잘 이어지고 어디서 깎이는가"를 본다. 아키타입은 공식 포지션 안을
+둘로 나눈 유형(Stage 5)이다. 규칙은 돌리기 전에 reports/eda.md 6.11(D52·D54)과 6.13(D71~D76)에 적었다.
 
-1. 기울기 지도: 묶음 평균을 뺀 X → Y, X → Z, Y → Z의 기울기를 묶음마다 구하고, 묶음끼리 다른지 검정한다.
-2. 반박 검사: 아키타입에는 여러 포지션이 섞여 있다. 포지션마다 맡은 일이 달라 생긴 기울기 차이를 빼고(아키타입 × 포지션
-   평균을 뺌) 다시 본다.
+1. 기울기 지도: 묶음 평균을 뺀 X → Y, X → Z, Y → Z의 기울기를 유형마다 구하고, **같은 포지션의 두 유형**이 다른지 검정한다.
+2. 반박 검사: 유형에는 세부 포지션이 섞여 있다. 맡은 일이 달라 생긴 차이를 빼고(유형 × 세부 포지션 평균을 뺌) 다시 본다.
 3. 예측: 모두 같은 계수 / 묶음마다 따로 학습 / 공통 계수 + 묶음별 차이(부분 풀링)를 같은 폴드에서 비교한다.
 
 Train 선수만 쓴다. 기울기는 값이 있는 선수만 쓰고(대치 안 함), 예측은 Stage 11과 같은 결측 추정을 쓴다.
@@ -17,6 +16,7 @@ import pandas as pd
 from sklearn.model_selection import RepeatedStratifiedKFold
 
 from src import config
+from src.features.archetypes import POSITIONS
 from src.features.game_targets import Y_TARGETS
 from src.modeling import z_composite as zp
 from src.modeling import z_link as zl
@@ -26,8 +26,7 @@ from src.modeling.regression import _BLUE, _GREEN, _INK, _MUTED, _ORANGE, _TARGE
 X_MOVES = {"tr40_smax_mean": ("40야드 최고속도", 1, "40-yd top speed"), "tr40_t10yd_mean": ("출발 후 10야드", -1, "10-yd burst"),
            "vertical": ("수직 점프", 1, "Vertical jump"), "broad_jump": ("제자리멀리뛰기", 1, "Broad jump")}
 MAIN_PAIRS = [("tr40_smax_mean", "g_smax_top5pct_mean"), ("tr40_t10yd_mean", "g_accel_tan_p99")]   # 물리 축이 같은 두 쌍 (D52)
-GROUPS = {"archetype": "아키타입", "position": "포지션", "weight3": "체중 세 등급"}
-GROUPS_EN = {"A1": "A1 light / fast", "A2": "A2 middle / hybrid", "A3": "A3 heavy / power"}
+GROUPS = {"archetype": "아키타입", "position": "포지션", "weight2": "체중 묶음"}      # 아키타입 · 체중 묶음은 포지션 안을 둘로 나눈 것
 N_BOOT, N_WILD, MIN_GROUP = 1000, 2000, 15
 RHOS = (0.0, 0.25, 0.5, 1.0)      # 부분 풀링에서 묶음별 차이를 허용하는 정도. 0이면 모두 같은 계수
 
@@ -44,10 +43,7 @@ def load_inputs() -> dict[str, object]:
     for t in Y_TARGETS:
         v[t] = train[t].astype(float).where(~train["low_exposure"].astype(bool))
     v["composite"] = score(everyone)["composite"]
-    groups = {"archetype": inputs["labels"].to_numpy(), "position": score.pos}
-    w = zl._group_labels(train, everyone, "weight3")      # 라벨 번호를 가벼운 순서로 바꾼다
-    order = train["combine_weight"].groupby(w).mean().sort_values().index
-    groups["weight3"] = pd.Series(w).map({k: f"W{i + 1}" for i, k in enumerate(order)}).to_numpy()
+    groups = {"archetype": inputs["labels"].to_numpy(), "position": score.pos, "weight2": zl._group_labels(train, everyone, "weight2")}
     return inputs | {"score": score, "values": v, "groups": groups}
 
 
@@ -65,7 +61,9 @@ def _moments(x: np.ndarray, y: np.ndarray, W: np.ndarray, cell: np.ndarray, to_g
 
 
 def slopes(x: np.ndarray, y: np.ndarray, g: np.ndarray, within: np.ndarray | None = None, seed: int = config.SEED) -> dict[str, object]:
-    """묶음마다 기울기와 95% 구간, 그리고 "기울기가 모두 같다"의 p값.
+    """묶음마다 기울기와 95% 구간, 그리고 "기울기가 같다"의 p값.
+
+    묶음 이름이 "포지션-유형"이면 "같은 포지션의 유형끼리는 기울기가 같다"를 검정한다(D74). 포지션끼리 다른 것은 세지 않는다.
 
     within을 주면 (묶음 × within) 평균을 뺀다. 단위는 묶음 평균을 뺀 뒤의 표준편차 하나로 맞춰, 묶음끼리 바로 비교할 수 있다.
     """
@@ -85,6 +83,9 @@ def slopes(x: np.ndarray, y: np.ndarray, g: np.ndarray, within: np.ndarray | Non
     one = np.ones((len(x), 1))
     sxy, sxx = _moments(x, y, one, cell, to_group)
     b, common = (sxy / sxx).ravel(), float(sxy.sum() / sxx.sum())
+    parents, pi = np.unique([str(k).split("-")[0] if "-" in str(k) else "all" for k in names], return_inverse=True)
+    up = np.eye(len(parents))[pi]                           # 묶음 → 검정에서 "기울기가 같다"고 놓는 단위 (포지션 또는 전체)
+    shared = ((up.T @ sxy) / (up.T @ sxx)).ravel()[pi][gi]
 
     rng = np.random.default_rng(seed)
     W = np.zeros((len(x), N_BOOT))                          # 묶음 안에서 선수를 다시 뽑는다
@@ -95,14 +96,14 @@ def slopes(x: np.ndarray, y: np.ndarray, g: np.ndarray, within: np.ndarray | Non
     boot = bxy / np.where(bxx > 1e-9, bxx, np.nan)
     low, high = np.nanpercentile(boot, [2.5, 97.5], axis=1)
 
-    xc, yc = demean(x), demean(y)                           # 공통 기울기가 맞다고 놓고 잔차의 부호만 섞는다
-    r = yc - common * xc
-    fitted = common * xc
+    xc, yc = demean(x), demean(y)                           # 같은 기울기가 맞다고 놓고 잔차의 부호만 섞는다
+    fitted = shared * xc
+    r = yc - fitted
     Y = fitted[:, None] + r[:, None] * rng.choice([-1.0, 1.0], size=(len(x), N_WILD))
     Y = np.column_stack([yc, Y])
     sxy_s, _ = _moments(xc, Y, np.ones_like(Y), cell, to_group)
     syy = ((Y - cell @ ((cell.T @ Y) / cell.sum(axis=0)[:, None])) ** 2).sum(axis=0)
-    gain = (sxy_s**2 / sxx).sum(axis=0) - sxy_s.sum(axis=0) ** 2 / sxx.sum()
+    gain = (sxy_s**2 / sxx).sum(axis=0) - ((up.T @ sxy_s) ** 2 / (up.T @ sxx)).sum(axis=0)
     f = gain / (syy - (sxy_s**2 / sxx).sum(axis=0))
     p = float((1 + (f[1:] >= f[0]).sum()) / (1 + N_WILD))
     sd_in = np.sqrt(sxx.ravel() / np.bincount(gi))
@@ -114,24 +115,46 @@ PATHS = {"X → Y": [(x, y) for x in X_MOVES for y in Y_TARGETS], "X → Z": [(x
 
 
 def slope_map(inputs: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """(경로 × 묶음 방식 × 묶음) 기울기 표와, 기울기가 같은지 검정한 표. `check`가 '포지션까지 뺌'인 줄이 반박 검사다.
+    """(경로 × 묶음 방식 × 묶음) 기울기 표와, 기울기가 같은지 검정한 표. `check`가 '세부 포지션까지 뺌'인 줄이 반박 검사다.
 
-    포지션에도 같은 잣대를 대려고, 세부 포지션(드래프트 이후 정보, 해석용) 평균까지 뺀 줄을 함께 둔다.
-   """
+    아키타입과 체중 묶음은 "같은 포지션의 두 묶음이 같은가", 포지션은 "다섯 포지션이 같은가"를 검정한다.
+    세부 포지션은 드래프트 이후 정보라 이 해석에만 쓴다.
+    """
     v, groups, long, tests = inputs["values"], inputs["groups"], [], []
-    designs = [(g, "묶음 평균만 뺌", None) for g in GROUPS] + [(g, "포지션까지 뺌", groups["position"]) for g in ("archetype", "weight3")]
-    designs.append(("position", "세부 포지션까지 뺌", inputs["train"]["sub_position"].to_numpy()))   # 결과를 본 뒤 더한 확인 (해석용)
+    sub = inputs["train"]["sub_position"].to_numpy()
     for path, pairs in PATHS.items():
-        for grouping, check, within in designs:
-            for a, b in pairs:
-                r = slopes(v[a].to_numpy(float), v[b].to_numpy(float), groups[grouping], within)
-                key = {"path": path, "grouping": grouping, "check": check, "from": a, "to": b, "main": (a, b) in MAIN_PAIRS}
-                long += [{**key, "group": n, "n": int(m), "slope": s, "low": lo, "high": hi, "corr": c, "x_sd": sd}
-                         for n, m, s, lo, hi, c, sd in zip(r["names"], r["n"], r["slope"], r["low"], r["high"], r["corr"], r["x_sd"])]
-                tests.append({**key, "n": int(r["n"].sum()), "common_slope": r["common"], "min_slope": r["slope"].min(), "max_slope": r["slope"].max(), "p_same": r["p_same"]})
+        for grouping in GROUPS:
+            for check, within in (("묶음 평균만 뺌", None), ("세부 포지션까지 뺌", sub)):
+                for a, b in pairs:
+                    r = slopes(v[a].to_numpy(float), v[b].to_numpy(float), groups[grouping], within)
+                    key = {"path": path, "grouping": grouping, "check": check, "from": a, "to": b, "main": (a, b) in MAIN_PAIRS}
+                    long += [{**key, "group": n, "n": int(m), "slope": s, "low": lo, "high": hi, "corr": c, "x_sd": sd}
+                             for n, m, s, lo, hi, c, sd in zip(r["names"], r["n"], r["slope"], r["low"], r["high"], r["corr"], r["x_sd"])]
+                    tests.append({**key, "n": int(r["n"].sum()), "n_groups": len(r["names"]), "common_slope": r["common"], "min_slope": r["slope"].min(), "max_slope": r["slope"].max(), "p_same": r["p_same"]})
     tests = pd.DataFrame(tests)
     tests["q_same"] = tests.groupby(["path", "grouping", "check"])["p_same"].transform(lambda p: _bh_q(p))
     return pd.DataFrame(long).round(4), tests.round(4)
+
+
+def slope_by_position(inputs: dict) -> pd.DataFrame:
+    """주 비교 두 쌍을 포지션마다 따로 검정한다. BH 보정은 쌍마다 포지션끼리 한다 (D74)."""
+    v, g, w, rows = inputs["values"], inputs["groups"]["archetype"], inputs["train"]["combine_weight"], []
+    for a, b in MAIN_PAIRS:
+        for p in POSITIONS:
+            m = inputs["groups"]["position"] == p
+            size = pd.Series(g[m])[(v.loc[m, a].notna() & v.loc[m, b].notna()).to_numpy()].value_counts()
+            if (size >= MIN_GROUP).sum() < 2:
+                rows.append({"from": a, "to": b, "position": p, "note": "15명 미만인 유형이 있어 비교하지 않음"})
+                continue
+            r = slopes(v.loc[m, a].to_numpy(float), v.loc[m, b].to_numpy(float), g[m])
+            order = np.argsort([w[g == k].mean() for k in r["names"]])
+            row = {"from": a, "to": b, "position": p}
+            for side, k in zip(("light", "heavy"), order):
+                row |= {side: r["names"][k], f"n_{side}": int(r["n"][k]), f"slope_{side}": r["slope"][k], f"low_{side}": r["low"][k], f"high_{side}": r["high"][k]}
+            rows.append(row | {"p_same": r["p_same"], "note": ""})
+    t = pd.DataFrame(rows)
+    t["q_same"] = t.groupby("from")["p_same"].transform(_bh_q)
+    return t.round(4)
 
 
 # =====================================================================
@@ -202,7 +225,7 @@ def compare_pooling(inputs: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
         for g_name in GROUPS:
             for way in ("따로 학습", "부분 풀링"):
                 add((g_name, way), (g_name, "같은 계수"), f"{way}이 같은 계수보다 나은가")
-        for other in ("position", "weight3"):
+        for other in ("position", "weight2"):
             add(("archetype", "같은 계수"), (other, "같은 계수"), f"아키타입이 {GROUPS[other]}보다 나은가")
     return pd.DataFrame(long).round(4), pd.DataFrame(pairs).round(4)
 
@@ -212,7 +235,8 @@ def check_slopes_match_ols(inputs: dict) -> float:
     v, g = inputs["values"], inputs["groups"]["archetype"]
     a, b = MAIN_PAIRS[0]
     x, y = v[a].to_numpy(float), v[b].to_numpy(float)
-    r, ok = slopes(x, y, g), np.isfinite(x) & np.isfinite(y)
+    r = slopes(x, y, g)
+    ok = np.isfinite(x) & np.isfinite(y) & np.isin(g, r["names"])        # 15명 미만인 유형은 뺀다
     sd = lambda q: (pd.Series(q[ok]) - pd.Series(q[ok]).groupby(g[ok]).transform("mean")).std(ddof=0)
     direct = [np.polyfit(x[ok & (g == k)], y[ok & (g == k)], 1)[0] * sd(x) / sd(y) for k in r["names"]]
     return float(np.abs(np.array(direct) - r["slope"]).max())
@@ -221,25 +245,27 @@ def check_slopes_match_ols(inputs: dict) -> float:
 # =====================================================================
 # [단계: 그림] 보고서용 (영문 라벨)
 # =====================================================================
-def plot_slopes(long: pd.DataFrame, tests: pd.DataFrame, save: bool = True):
-    """물리 축이 같은 두 쌍의 기울기. 왼쪽은 아키타입 평균만, 오른쪽은 포지션 평균까지 뺀 것."""
+def plot_slopes(by_position: pd.DataFrame, save: bool = True):
+    """물리 축이 같은 두 쌍의 기울기를 포지션마다 두 유형으로 나눠 그린다."""
     plt = _plt()
-    fig, axes = plt.subplots(1, 4, figsize=(13, 3.2), sharey=True, sharex=True)
-    checks = {"묶음 평균만 뺌": "within archetype", "포지션까지 뺌": "within archetype and position"}
-    for ax, ((a, b), check) in zip(axes, [(p, c) for p in MAIN_PAIRS for c in checks]):
-        q = lambda t: t[(t["grouping"] == "archetype") & (t["check"] == check) & (t["from"] == a) & (t["to"] == b)]
-        d, t = q(long).reset_index(drop=True), q(tests).iloc[0]
-        ax.axvline(0, color=_INK, lw=0.8)
-        ax.axvline(t["common_slope"], color=_MUTED, lw=1, ls="--")
-        ax.errorbar(d["slope"], d.index, xerr=[d["slope"] - d["low"], d["high"] - d["slope"]], fmt="none", ecolor=_MUTED, elinewidth=1.4)
-        ax.scatter(d["slope"], d.index, s=55, color=[_BLUE, _ORANGE, _GREEN][: len(d)], zorder=3)
-        ax.set_yticks(d.index, [GROUPS_EN[k] for k in d["group"]], color=_INK)
-        p = "p < 0.001" if t["p_same"] < 0.001 else f"p = {t['p_same']:.2f}"
-        ax.set_title(f"{X_MOVES[a][2]} → {_TARGET_EN[b].lower()}\n{checks[check]}\nsame slope? {p}", fontsize=8.5, color=_INK, loc="left")
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 3.9), sharey=True, sharex=True)
+    for ax, (a, b) in zip(axes, MAIN_PAIRS):
+        d = by_position[by_position["from"] == a].set_index("position").loc[POSITIONS]
+        for k, (side, color, name) in enumerate((("light", _BLUE, "lighter type"), ("heavy", _ORANGE, "heavier type"))):
+            y = np.arange(len(d)) + (k - 0.5) * 0.28
+            ax.hlines(y, d[f"low_{side}"], d[f"high_{side}"], color=color, lw=2)
+            ax.plot(d[f"slope_{side}"], y, "o", color=color, ms=7, label=name)
+        for i, p in enumerate(POSITIONS):
+            if pd.isna(d.loc[p, "p_same"]):
+                ax.text(0.04, i, "too few players to compare", fontsize=8, color=_MUTED, va="center")
+        ax.axvline(0, color=_MUTED, lw=1)
+        ax.set_yticks(range(len(POSITIONS)), POSITIONS, color=_INK)
+        ax.set_title(f"combine {X_MOVES[a][2].lower()} → in-game {_TARGET_EN[b].lower()}", fontsize=10, color=_INK, loc="left")
         _clean(ax)
-    axes[0].invert_yaxis()
-    fig.supxlabel("standardized slope (bars: 95% bootstrap interval, dashed: one common slope)", fontsize=8, color=_MUTED)
-    fig.tight_layout(rect=(0, 0.02, 1, 1))
+    axes[0].set_ylim(len(POSITIONS) - 0.4, -0.6)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="upper right", ncol=2, fontsize=9, frameon=False)
+    fig.supxlabel("standardized slope within each type (bars: 95% bootstrap interval)", fontsize=8.5, color=_MUTED)
+    fig.tight_layout(rect=(0, 0.01, 1, 0.94))
     if save:
         fig.savefig(config.fig_path(14, "slopes"), dpi=config.FIG_DPI)
     return fig
@@ -250,14 +276,14 @@ def plot_pooling(long: pd.DataFrame, save: bool = True):
     plt = _plt()
     d = long[long["grouping"] == "archetype"].pivot(index="target", columns="training", values="r2_total").loc[[*Y_TARGETS, "composite"]]
     d = d.sub(d["묶음 평균만"], axis=0)
-    names = {"같은 계수": ("one shared set of slopes", _BLUE), "부분 풀링": ("partial pooling", _GREEN), "따로 학습": ("separate model per archetype", _ORANGE)}
+    names = {"같은 계수": ("one shared set of slopes", _BLUE), "부분 풀링": ("partial pooling", _GREEN), "따로 학습": ("separate model per type", _ORANGE)}
     fig, ax = plt.subplots(figsize=(7.5, 3.4))
     for k, (way, (lab, col)) in enumerate(names.items()):
         ax.scatter(d[way], np.arange(len(d)) + (k - 1) * 0.18, s=50, color=col, label=lab, zorder=3)
     ax.axvline(0, color=_INK, lw=0.8)
     ax.set_yticks(range(len(d)), [_TARGET_EN.get(t, "Composite score") for t in d.index], color=_INK)
     ax.invert_yaxis()
-    ax.set_xlabel("R² gained by combine data over the archetype mean", fontsize=8, color=_MUTED)
+    ax.set_xlabel("R² gained by combine data over the type mean", fontsize=8, color=_MUTED)
     ax.legend(fontsize=8, frameon=False, loc="upper center", bbox_to_anchor=(0.45, 1.14), ncol=3)
     _clean(ax)
     fig.tight_layout()
@@ -266,7 +292,7 @@ def plot_pooling(long: pd.DataFrame, save: bool = True):
     return fig
 
 
-TABLES = ("slopes", "slope_tests", "pooling", "pooling_pairs")
+TABLES = ("slopes", "slope_tests", "slope_by_position", "pooling", "pooling_pairs")
 
 
 def run_archetype_transfer(save: bool = True) -> dict[str, object]:
@@ -275,11 +301,12 @@ def run_archetype_transfer(save: bool = True) -> dict[str, object]:
     inputs = load_inputs()
     out = dict(inputs)
     out["slopes"], out["slope_tests"] = slope_map(inputs)
+    out["slope_by_position"] = slope_by_position(inputs)
     out["pooling"], out["pooling_pairs"] = compare_pooling(inputs)
     if save:
         for name in TABLES:
             out[name].to_csv(config.TABLES_DIR / f"14_{name}.csv", index=False)
-        plot_slopes(out["slopes"], out["slope_tests"])
+        plot_slopes(out["slope_by_position"])
         plot_pooling(out["pooling"])
     return out
 

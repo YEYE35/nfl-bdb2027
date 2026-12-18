@@ -22,7 +22,7 @@ from src.modeling import z_link as zl
 USAGE = ["rookie_snaps_reg", "career_start_rate", "career_snaps_per_season"]
 N_PERM = 2000
 MIN_COHORT = 5                    # 학습 선수가 이보다 적은 (포지션 × 연도)는 그 연도 선수 전체로 백분위를 매긴다
-GROUPS = ("position", "archetype", "weight3")
+GROUPS = ("position", "archetype", "weight2")      # 아키타입 = 포지션 안의 유형, weight2 = 포지션 안을 체중만으로 나눈 기준선 (D71·D73)
 TARGETS = {"composite": "종합 성과 점수 (새 Z)", "top_third": "종합 점수 상위 1/3", "usage": "기용 점수만 (해석용)", "efficiency": "효율 점수만 (해석용)"}
 
 
@@ -150,7 +150,7 @@ def run_one(inputs: dict, score: CompositeScore, x_cols: list[str], fill: str, t
     """(점수 × 검증 × 묶음) 표와 묶음 비교 표."""
     train = inputs["train"]
     maker = zl.FoldMaker(train, x_cols, fill)
-    full = {"position": score.pos, "archetype": inputs["labels"].to_numpy(), "weight3": zl._group_labels(train, np.arange(len(train)), "weight3")}
+    full = {"position": score.pos, "archetype": inputs["labels"].to_numpy(), "weight2": zl._group_labels(train, np.arange(len(train)), "weight2")}
     long, pairs = [], []
     for target in targets:
         for kind in ("cv", "year"):
@@ -160,7 +160,7 @@ def run_one(inputs: dict, score: CompositeScore, x_cols: list[str], fill: str, t
                 if kind == "year":
                     row |= {f"r2_within_{y}": v for y, v in zip(np.unique(score.year), r["by_fold"])}
                 long.append(row)
-            for other, name in (("position", "포지션"), ("weight3", "체중 등급")):
+            for other, name in (("position", "포지션"), ("weight2", "체중 묶음")):
                 d, se, v = _verdict(res["archetype"], res[other], kind, name)
                 pairs.append({"target": target, "check": kind, "versus": name, "delta": d, "two_se": 2 * se, "better": v})
     return pd.DataFrame(long).round(4), pd.DataFrame(pairs).round(4)
@@ -173,7 +173,7 @@ INPUTS = {"나이만": zl.X_AGE, "컴바인만": zl.X_MAIN, "나이 + 컴바인"
 def compare_inputs(inputs: dict, score: CompositeScore, targets: tuple[str, ...] = ("composite", "top_third"), n_perm: int = N_PERM) -> tuple[pd.DataFrame, pd.DataFrame]:
     """나이만 / 컴바인만 / 나이 + 컴바인. 컴바인이 보태는 몫은 "나이 + 컴바인"에서 "나이만"을 뺀 값이다 (D49)."""
     train = inputs["train"]
-    full = {"position": score.pos, "archetype": inputs["labels"].to_numpy(), "weight3": zl._group_labels(train, np.arange(len(train)), "weight3")}
+    full = {"position": score.pos, "archetype": inputs["labels"].to_numpy(), "weight2": zl._group_labels(train, np.arange(len(train)), "weight2")}
     makers = {name: zl.FoldMaker(train, cols) for name, cols in INPUTS.items()}
     long, pairs = [], []
     for target in targets:

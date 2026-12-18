@@ -1,0 +1,13 @@
+{
+  "opened_at": "2026-12-18T05:58:48",
+  "evaluations": [
+    "6_regression",
+    "7_classification",
+    "16_selection"
+  ],
+  "finished": [
+    "6_regression",
+    "7_classification",
+    "16_selection"
+  ]
+}
