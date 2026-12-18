@@ -289,7 +289,7 @@ def residual_profile(inputs: dict, resid: np.ndarray) -> pd.DataFrame:
 # =====================================================================
 # [단계: 거품 예측] 드래프트 전 정보로 미리 맞힐 수 있는가
 # =====================================================================
-def _bust_fold(inputs: dict, makers: dict, P: np.ndarray, task: str, tr: np.ndarray, va: np.ndarray, seed: int) -> dict[str, tuple[float, float, float]]:
+def _bust_fold(inputs: dict, makers: dict, P: np.ndarray, task: str, tr: np.ndarray, va: np.ndarray, seed: int) -> dict[str, object]:
     """라벨도 폴드 안에서 만든다: 기대 점수 모델과 잔차의 표준편차를 학습 폴드에서만 구한다."""
     df, y = inputs["train"], inputs["score"](tr)["composite"]
     r_tr, pos = np.zeros(len(tr)), df["combine_position"].to_numpy()
@@ -299,32 +299,64 @@ def _bust_fold(inputs: dict, makers: dict, P: np.ndarray, task: str, tr: np.ndar
     early = (df["draft_tier"] == "1-3R").to_numpy()
     in_tr, in_va = (early[i] == (task == "거품") for i in (tr, va))
     t, t_va = (sign * r_tr / r_tr.std() >= CUT)[in_tr].astype(int), (sign * r_va / r_tr.std() >= CUT)[in_va].astype(int)
-    if not t_va.any() or t_va.all():          # 검증 폴드에 해당 선수가 없으면 AP를 계산할 수 없다
-        return {}
-    rng = np.random.default_rng(seed)         # 양성이 몇 명뿐이면 아무렇게나 줄 세워도 AP가 비율보다 높게 나온다. 그 평균을 기준으로 쓴다
-    out = {"무작위 순서": (float(np.mean([average_precision_score(t_va, rng.random(len(t_va))) for _ in range(500)])), 0.5, float(t_va.mean()))}
+    if not t.any() or t.all():
+        return {"fold": {}, "t_va": t_va, "scores": {}}
     blocks = {"드래프트 순번 (참고)": (P[tr], P[va])} | {n: _centered_x(m, tr, va) for n, m in makers.items()}
+    raw_scores: dict[str, np.ndarray] = {}
     for name, (A, B) in blocks.items():
         use = A[in_tr].std(axis=0) > 1e-9     # 이 선수들 안에서 값이 모두 같은 열은 뺀다
         for kind in ("로지스틱", "RBF-SVC"):
-            s = _fit_classifier(kind, A[in_tr][:, use], t, B[in_va][:, use])
-            out[f"{name} | {kind}"] = (average_precision_score(t_va, s), roc_auc_score(t_va, s), float(t_va.mean()))
-    return out
+            raw_scores[f"{name} | {kind}"] = _fit_classifier(kind, A[in_tr][:, use], t, B[in_va][:, use])
+    fold_metrics: dict[str, tuple[float, float, float]] = {}
+    if t_va.any() and not t_va.all():         # 양성이 0명인 폴드는 폴드 단위 AP를 계산할 수 없으므로 OOF 집계에만 포함한다
+        rng = np.random.default_rng(seed)     # 양성이 몇 명뿐이면 아무렇게나 줄 세워도 AP가 비율보다 높게 나온다. 그 평균을 기준으로 쓴다
+        fold_metrics["무작위 순서"] = (float(np.mean([average_precision_score(t_va, rng.random(len(t_va))) for _ in range(500)])), 0.5, float(t_va.mean()))
+        for label_name, s in raw_scores.items():
+            fold_metrics[label_name] = (average_precision_score(t_va, s), roc_auc_score(t_va, s), float(t_va.mean()))
+    return {"fold": fold_metrics, "t_va": t_va, "scores": raw_scores}
 
 
 def predict_bust(inputs: dict) -> pd.DataFrame:
-    """아무렇게나 줄 세운 것보다 나은가 (D62). 불균형은 클래스 가중치로 다룬다."""
+    """아무렇게나 줄 세운 것보다 나은가 (D62). 불균형은 클래스 가중치로 다룬다.
+
+    양성 0명 폴드 드롭으로 인한 생존 편향을 투명하게 점검하기 위해, 반복별 전체 OOF AP(`ap_oof`)와 드롭 폴드 수(`n_dropped`)를 함께 보고한다.
+    """
     train, P = inputs["train"], pick_matrix(inputs["train"])
     makers, tabs = {n: zl.FoldMaker(train, c) for n, c in zp.INPUTS.items()}, []
+    folds = clf.make_folds(train)
     for task in ("거품", "숨은 보석"):
-        parts = [p for p in Parallel(n_jobs=-1)(delayed(_bust_fold)(inputs, makers, P, task, a, b, config.SEED + i) for i, (a, b) in enumerate(clf.make_folds(train))) if p]
+        raw = Parallel(n_jobs=-1)(delayed(_bust_fold)(inputs, makers, P, task, a, b, config.SEED + i) for i, (a, b) in enumerate(folds))
+        parts = [r["fold"] for r in raw if r["fold"]]
+        if not parts:
+            continue
+        n_dropped = len(raw) - len(parts)
+        # 반복별 전체 OOF AP 집계 (양성 0명 폴드를 버리지 않고 모든 선수 포함)
+        oof_ap: dict[str, list[float]] = {name: [] for name in parts[0]}
+        for rep_idx in range(config.CV_N_REPEATS):
+            chunk = raw[rep_idx * config.CV_N_SPLITS: (rep_idx + 1) * config.CV_N_SPLITS]
+            if not all(c["scores"] for c in chunk):
+                continue
+            t_rep = np.concatenate([c["t_va"] for c in chunk])
+            if not t_rep.any() or t_rep.all():
+                continue
+            rng = np.random.default_rng(config.SEED + rep_idx)
+            oof_ap["무작위 순서"].append(float(np.mean([average_precision_score(t_rep, rng.random(len(t_rep))) for _ in range(500)])))
+            for name in parts[0]:
+                if name == "무작위 순서":
+                    continue
+                s_rep = np.concatenate([c["scores"][name] for c in chunk])
+                oof_ap[name].append(float(average_precision_score(t_rep, s_rep)))
+
         ref = np.array([p["무작위 순서"][0] for p in parts])
         for name in parts[0]:
             ap, auc, base = np.array([p[name] for p in parts]).T
             d = ap - ref
-            se = zl.corrected_se(d) if name != "무작위 순서" else 0.0
-            tabs.append({"task": task, "model": name, "n_folds": len(parts), "base_rate": base.mean(), "ap": ap.mean(), "roc_auc": auc.mean(), "delta": d.mean(), "two_se": 2 * se,
-                         "p_value": float(2 * stats.t.sf(abs(d.mean()) / se, len(d) - 1)) if se > 0 else np.nan, "verdict": "기준" if se == 0 else "우위" if d.mean() > 2 * se else "열위" if d.mean() < -2 * se else "차이 없음"})
+            se = zl.corrected_se(d) if (name != "무작위 순서" and len(d) >= 2) else 0.0
+            p_val = float(2 * stats.t.sf(abs(d.mean()) / se, len(d) - 1)) if (se > 0 and len(d) >= 2) else np.nan
+            verdict = "기준" if name == "무작위 순서" else "표본 부족" if se == 0 else "우위" if d.mean() > 2 * se else "열위" if d.mean() < -2 * se else "차이 없음"
+            tabs.append({"task": task, "model": name, "n_folds": len(parts), "n_dropped": n_dropped, "base_rate": base.mean(), "ap": ap.mean(),
+                         "ap_oof": float(np.mean(oof_ap[name])) if oof_ap[name] else np.nan, "roc_auc": auc.mean(), "delta": d.mean(), "two_se": 2 * se,
+                         "p_value": p_val, "verdict": verdict})
     out = pd.DataFrame(tabs)
     out["q_value"] = _bh_q(out["p_value"])
     return out.round(4)

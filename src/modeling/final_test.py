@@ -65,6 +65,24 @@ def require_open() -> None:
         raise RuntimeError("Test는 봉인 상태입니다. src/modeling/final_test.py의 open_test()로만 열 수 있습니다.")
 
 
+def _preflight_check() -> None:
+    """평가 실행 전 필수 파일이 모두 준비되었는지 점검한다. 누락 시 락 파일을 쓰기 전에 중단한다."""
+    required = [
+        config.PROCESSED_FILES["master_player_table"],
+        config.TEST_IDS_PATH,
+    ]
+    if "6_regression" in EVALUATIONS and EVALUATIONS["6_regression"] is not None:
+        required.append(config.TABLES_DIR / "6_final_models.csv")
+    if "7_classification" in EVALUATIONS and EVALUATIONS["7_classification"] is not None:
+        required.append(config.TABLES_DIR / "7_final_models.csv")
+    missing = [p for p in required if not p.exists()]
+    if missing:
+        names = ", ".join(str(p) for p in missing)
+        raise FileNotFoundError(
+            f"Test 평가 전 필수 파일이 없어 중단했습니다(test_opened.json 미생성): {names}"
+        )
+
+
 def open_test(confirm: bool = False) -> dict[str, pd.DataFrame]:
     """세 단계의 최종 평가를 한 번에 실행하고 `reports/tables/*_test_result.csv`로 저장한다."""
     global _is_open
@@ -75,8 +93,8 @@ def open_test(confirm: bool = False) -> dict[str, pd.DataFrame]:
         raise RuntimeError(f"아직 등록되지 않은 평가가 있어 열 수 없습니다: {s['not_ready']}")
     if not confirm:
         raise RuntimeError("한 번 열면 되돌릴 수 없습니다. 팀이 합의한 뒤 confirm=True로 실행하세요.")
+    _preflight_check()
     record = {"opened_at": datetime.now().isoformat(timespec="seconds"), "evaluations": list(EVALUATIONS), "finished": []}
-    LOG_PATH.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     _is_open, out = True, {}
     try:
         for name, run in EVALUATIONS.items():

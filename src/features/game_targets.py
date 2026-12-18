@@ -74,11 +74,12 @@ def stream_rookie_play_peaks(
     game_season = dict(zip(games["game_id"], games["season"]))
     player_dy = dict(zip(players["nfl_id"], players["draft_year"]))
 
-    trk_cols = ["game_id", "play_id", "nfl_id", "s", "a", "dir", "o"]
+    trk_cols = ["game_id", "play_id", "nfl_id", "time", "s", "a", "dir", "o"]
     trk_dtypes = {
         "game_id": "int64",
         "play_id": "int32",
         "nfl_id": "int32",
+        "time": "object",
         "s": "float32",
         "a": "float32",
         "dir": "float32",
@@ -108,7 +109,7 @@ def stream_rookie_play_peaks(
             sub = ch.loc[rk_mask].reset_index(drop=True)
             rookie_frames += len(sub)
 
-            # [단계: 이상치 제거] 글리치 프레임 제외
+            # [단계: 이상치 탐지] 글리치 프레임 탐지 (삭제 전 인접 차분 마스킹에 먼저 사용)
             s = sub["s"].to_numpy(dtype=np.float32)
             a = sub["a"].to_numpy(dtype=np.float32)
             bad = (
@@ -119,29 +120,41 @@ def stream_rookie_play_peaks(
                 | (a < 0.0)
             )
             glitch_frames += int(bad.sum())
-            if bad.any():
-                sub = sub.loc[~bad].reset_index(drop=True)
-                if len(sub) == 0:
-                    continue
-                s = sub["s"].to_numpy(dtype=np.float32)
-                a = sub["a"].to_numpy(dtype=np.float32)
+            good = ~bad
+            if not good.any():
+                continue
 
-            # 같은 세그먼트 연속 프레임 마스크 (10Hz: dt = 0.1s)
+            # 같은 세그먼트 연속 프레임 마스크 + 실제 시간 간격(dt) 검증
             g_arr = sub["game_id"].to_numpy()
             p_arr = sub["play_id"].to_numpy()
             n_arr = sub["nfl_id"].to_numpy()
             same_seg = np.zeros(len(sub), dtype=bool)
+            dt = np.full(len(sub), np.nan, dtype=np.float64)
             if len(sub) > 1:
                 same_seg[1:] = (
                     (g_arr[1:] == g_arr[:-1])
                     & (p_arr[1:] == p_arr[:-1])
                     & (n_arr[1:] == n_arr[:-1])
                 )
+                ts = pd.to_datetime(sub["time"], format="ISO8601", errors="coerce").to_numpy(dtype="datetime64[ms]")
+                dt[1:] = (ts[1:] - ts[:-1]).astype("timedelta64[ms]").astype(np.float64) / 1000.0
+            # 삭제된 글리치 양옆 프레임(0.2초 간격)이나 결손 구간(dt > 0.15s)은 차분에서 제외
+            valid_pair = np.zeros(len(sub), dtype=bool)
+            if len(sub) > 1:
+                valid_pair[1:] = (
+                    same_seg[1:]
+                    & good[1:]
+                    & good[:-1]
+                    & np.isfinite(dt[1:])
+                    & (dt[1:] > 0.05)
+                    & (dt[1:] <= config.MAX_FRAME_GAP_SEC)
+                )
+            safe_dt = np.where(valid_pair[1:], dt[1:], 1.0) if len(sub) > 1 else np.empty(0, dtype=np.float64)
 
-            # 부호 있는 종방향 가속/감속 (dt = 0.1s)
+            # 부호 있는 종방향 가속/감속 (실제 dt 반영)
             ds_dt = np.full(len(sub), np.nan, dtype=np.float32)
             if len(sub) > 1:
-                ds_dt[1:] = np.where(same_seg[1:], (s[1:] - s[:-1]) * 10.0, np.nan)
+                ds_dt[1:] = np.where(valid_pair[1:], (s[1:] - s[:-1]) / safe_dt, np.nan).astype(np.float32)
             ds_dt[np.abs(ds_dt) > config.DECEL_GLITCH_YDS2] = np.nan
 
             a_tan_pos = np.where(np.isfinite(ds_dt), np.maximum(ds_dt, 0.0), np.nan).astype(np.float32)
@@ -152,31 +165,32 @@ def stream_rookie_play_peaks(
             a_lat = np.full(len(sub), np.nan, dtype=np.float32)
             if len(sub) > 1:
                 d_dir = ((direction[1:] - direction[:-1] + 180.0) % 360.0) - 180.0
-                omega = np.abs(np.deg2rad(d_dir)) * 10.0
-                valid_turn = same_seg[1:] & (s[1:] >= 1.5) & np.isfinite(omega)
-                a_lat[1:] = np.where(valid_turn, np.minimum(s[1:] * omega, config.ACCEL_GLITCH_YDS2), np.nan)
+                omega = np.abs(np.deg2rad(d_dir)) / safe_dt
+                valid_turn = valid_pair[1:] & (s[1:] >= 1.5) & np.isfinite(omega)
+                a_lat[1:] = np.where(valid_turn, np.minimum(s[1:] * omega, config.ACCEL_GLITCH_YDS2), np.nan).astype(np.float32)
 
             # 자세-이동각 전환율 (|o - dir|의 변화 속도: DB 백페달→브레이크, OL 패스셋 민첩성)
             orient = sub["o"].to_numpy(dtype=np.float32)
             od_diff = np.abs(((orient - direction + 180.0) % 360.0) - 180.0)
             hip_flip = np.full(len(sub), np.nan, dtype=np.float32)
             if len(sub) > 1:
-                d_od = np.abs(od_diff[1:] - od_diff[:-1]) * 10.0  # deg/s
-                valid_hf = same_seg[1:] & (s[1:] >= 1.5) & np.isfinite(d_od) & (d_od <= 900.0)
-                hip_flip[1:] = np.where(valid_hf, d_od, np.nan)
+                d_od = np.abs(od_diff[1:] - od_diff[:-1]) / safe_dt  # deg/s
+                valid_hf = valid_pair[1:] & (s[1:] >= 1.5) & np.isfinite(d_od) & (d_od <= 900.0)
+                hip_flip[1:] = np.where(valid_hf, d_od, np.nan).astype(np.float32)
 
-            moving = s >= config.MOVING_SPEED
+            # 차분 계산 후 정상 프레임(~bad)만 집계 테이블에 포함
+            moving = s[good] >= config.MOVING_SPEED
             work = pd.DataFrame({
-                "game_id": g_arr,
-                "play_id": p_arr,
-                "nfl_id": n_arr,
-                "s": s,
-                "a": a,
-                "a_tan_pos": a_tan_pos,
-                "a_tan_neg": a_tan_neg,
-                "a_lat": a_lat,
-                "hip_flip": hip_flip,
-                "s_moving": np.where(moving, s, 0.0).astype(np.float32),
+                "game_id": g_arr[good],
+                "play_id": p_arr[good],
+                "nfl_id": n_arr[good],
+                "s": s[good],
+                "a": a[good],
+                "a_tan_pos": a_tan_pos[good],
+                "a_tan_neg": a_tan_neg[good],
+                "a_lat": a_lat[good],
+                "hip_flip": hip_flip[good],
+                "s_moving": np.where(moving, s[good], 0.0).astype(np.float32),
                 "is_moving": moving.astype(np.int32),
             })
 

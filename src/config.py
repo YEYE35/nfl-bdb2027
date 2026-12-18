@@ -182,6 +182,9 @@ PROCESSED_FILES = {
     "game_rookie_athletic": PROCESSED_DIR / "game_rookie_athletic.parquet",        # T3
     "game_rookie_role": PROCESSED_DIR / "game_rookie_role.parquet",                # T4
     "master_player_table": PROCESSED_DIR / "master_player_table.parquet",          # T5
+    "z_candidates_train": PROCESSED_DIR / "z_candidates_train.parquet",            # Stage 9
+    "archetype_groups_train": PROCESSED_DIR / "archetype_groups_train.parquet",    # Stage 10 (대조)
+    "z_composite_train": PROCESSED_DIR / "z_composite_train.parquet",              # Stage 13
 }
 
 # ============================================================
@@ -232,9 +235,10 @@ DRILL_COLS = [
 ]
 NGS_COLS = ["ngs_athleticism_score", "ngs_college_production_score", "ngs_final_score"]
 
-# 드래프트 결과 컬럼 (절대 입력 피처 X로 사용 금지 — 층화 분할 및 사후 버스트/스틸 진단 전용)
+# 드래프트 결과 및 사후 포지션 컬럼 (절대 입력 피처 X로 사용 금지 — 층화 분할 및 사후 버스트/스틸·역할 진단 전용)
 DRAFT_FORBIDDEN_FEATURE_COLS = [
     "draft_round", "draft_pick_within_round", "draft_overall_pick", "draft_tier",
+    "nfl_position", "sub_position",
 ]
 
 # 컴바인 트라이얼 키 및 잘림 기준 (D1, D7)

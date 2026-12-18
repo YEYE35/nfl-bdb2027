@@ -93,8 +93,11 @@ def clean_and_compute_frame_kinematics(ct: pd.DataFrame) -> tuple[pd.DataFrame, 
     )
 
     # 부호 있는 종방향 가속도 ds/dt (추진 a_tan_pos vs 제동 a_tan_neg 분리)
+    # 직전 프레임(i-1)이 글리치인 경우도 차분에서 제외한다
+    prev_clean = np.ones(len(ply), dtype=bool)
+    prev_clean[1:] = ~flag_glitch[:-1]
     ds_dt = np.full(len(ply), np.nan, dtype=np.float64)
-    valid_dt = same_trial & (dt > 0.05) & (dt <= config.MAX_FRAME_GAP_SEC) & (~flag_glitch)
+    valid_dt = same_trial & (dt > 0.05) & (dt <= config.MAX_FRAME_GAP_SEC) & (~flag_glitch) & prev_clean
     ds_dt[1:] = np.where(valid_dt[1:], (s[1:] - s[:-1]) / np.where(valid_dt[1:], dt[1:], 1.0), np.nan)
     ds_dt[np.abs(ds_dt) > config.DECEL_GLITCH_YDS2] = np.nan
 
@@ -578,28 +581,36 @@ def mark_core_tracking(reliability: pd.DataFrame, players: pd.DataFrame) -> pd.D
 
 
 def train_players_only(df: pd.DataFrame) -> pd.DataFrame:
-    """고정 Test 명단(`test_ids.csv`)이 있으면 그 선수들을 뺀다. 명단을 만들기 전이면 그대로 돌려준다."""
+    """고정 Test 명단(`test_ids.csv`)을 제외한 Train 선수만 반환한다. 명단이 없으면 Test 누수 방지를 위해 예외를 발생시킨다."""
     if not config.TEST_IDS_PATH.exists():
-        return df
+        raise FileNotFoundError(
+            f"Test 분할 파일이 없습니다: {config.TEST_IDS_PATH}. "
+            "Test 누수 방지를 위해 Stage 4에서 test_ids.csv를 먼저 생성하세요."
+        )
     return df[~df["nfl_id"].isin(pd.read_csv(config.TEST_IDS_PATH)["nfl_id"])]
 
 
-def run_combine_fe(save: bool = True) -> dict[str, pd.DataFrame]:
+def run_combine_fe(save: bool = True) -> dict[str, pd.DataFrame | None]:
     """Stage 2 전체 파이프라인 실행 및 Parquet 저장."""
     config.ensure_dirs()
     cr, ct, pl = load_combine_raw()
     ply, _ = clean_and_compute_frame_kinematics(ct)
     trials, flags, curves = extract_trial_table(ply)
     player_fe = build_combine_player_features(cr, pl, trials)
-    train_fe = train_players_only(player_fe)
-    reliability = mark_core_tracking(combine_feature_reliability(trials, train_fe), train_fe)
+    reliability = None
+    if config.TEST_IDS_PATH.exists():
+        train_fe = train_players_only(player_fe)
+        reliability = mark_core_tracking(combine_feature_reliability(trials, train_fe), train_fe)
+    else:
+        print("[경고] test_ids.csv가 없어 Test 누수 방지를 위해 신뢰도 산출(2_feature_reliability.csv)을 건너뜁니다.")
 
     if save:
         trials.to_parquet(config.PROCESSED_FILES["combine_trials"], index=False)
         flags.to_parquet(config.PROCESSED_FILES["combine_trial_flags"], index=False)
         curves.to_parquet(config.PROCESSED_FILES["combine_forty_curves"], index=False)
         player_fe.to_parquet(config.PROCESSED_FILES["combine_player_features"], index=False)
-        reliability.to_csv(config.TABLES_DIR / "2_feature_reliability.csv", index=False)
+        if reliability is not None:
+            reliability.to_csv(config.TABLES_DIR / "2_feature_reliability.csv", index=False)
         print("[확인된 결과] Stage 2 Parquet 4종 저장 완료 -> data/processed/")
 
     return {

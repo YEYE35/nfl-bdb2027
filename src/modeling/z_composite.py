@@ -21,7 +21,7 @@ from src.modeling import z_link as zl
 
 USAGE = ["rookie_snaps_reg", "career_start_rate", "career_snaps_per_season"]
 N_PERM = 2000
-MIN_COHORT = 5                    # 학습 선수가 이보다 적은 (포지션 × 연도)는 그 연도 선수 전체로 백분위를 매긴다
+MIN_COHORT = 5                    # 학습 선수가 이보다 적은 (포지션 × 연도)는 같은 포지션 학습 선수 전체(in_pos & is_fit)로 백분위를 매긴다
 GROUPS = ("position", "archetype", "weight2")      # 아키타입 = 포지션 안의 유형, weight2 = 포지션 안을 체중만으로 나눈 기준선 (D71·D73)
 TARGETS = {"composite": "종합 성과 점수 (새 Z)", "top_third": "종합 점수 상위 1/3", "usage": "기용 점수만 (해석용)", "efficiency": "효율 점수만 (해석용)"}
 
@@ -68,13 +68,17 @@ class CompositeScore:
         usage, kpi = np.full(self.usage.shape, np.nan), np.full(self.kpi.shape, np.nan)
         for p in np.unique(self.pos):
             in_pos = self.pos == p
+            pos_fit = in_pos & is_fit
+            fallback_ref = pos_fit if pos_fit.any() else is_fit
             for y in np.unique(self.year):
                 cell = in_pos & (self.year == y)
-                ref = cell & is_fit if (cell & is_fit).sum() >= MIN_COHORT else cell
+                cell_fit = cell & is_fit
+                # 학습 선수가 부족한 소규모 셀이나 미관측 연도(LOGO)에서도 검증·테스트 선수가 참조분포에 섞이지 않도록 학습 포지션 분포로 대체
+                ref = cell_fit if cell_fit.sum() >= MIN_COHORT else fallback_ref
                 for k in range(usage.shape[1]):
                     usage[cell, k] = _percentile(self.usage[cell, k], self.usage[ref, k])
             for k in range(kpi.shape[1]):
-                kpi[in_pos, k] = _percentile(self.kpi[in_pos, k], self.kpi[in_pos & is_fit, k])
+                kpi[in_pos, k] = _percentile(self.kpi[in_pos, k], self.kpi[fallback_ref, k])
         a = usage.mean(axis=1)
         with np.errstate(invalid="ignore"):
             count = np.isfinite(kpi).sum(axis=1)

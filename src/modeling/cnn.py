@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 from sklearn.linear_model import RidgeCV
-from sklearn.model_selection import GridSearchCV, KFold, train_test_split
+from sklearn.model_selection import GridSearchCV, GroupKFold, KFold, train_test_split
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVR
 
@@ -103,12 +103,19 @@ def _network(dropout: float):
 
 
 def _augment(X: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """곡선마다 시간축을 ±3% 안에서 늘이거나 줄이고 작은 잡음을 더한다."""
+    """곡선마다 시간축을 ±3% 안에서 늘이거나 줄이고 작은 잡음을 더한다.
+
+    시간 워핑(t -> k*t) 시 속도 채널 s(kt)의 시간 미분인 가속도 채널(1번)에는 연쇄법칙 배율 k를 곱해 물리 정합성을 유지한다.
+    """
     n, c, t = X.shape
     grid, out = np.arange(t), np.empty_like(X)
     for i, k in enumerate(1 + rng.uniform(-WARP, WARP, n)):
-        for j in range(c):
-            out[i, j] = np.interp(np.clip(grid * k, 0, t - 1), grid, X[i, j])
+        t_warp = np.clip(grid * k, 0, t - 1)
+        out[i, 0] = np.interp(t_warp, grid, X[i, 0])
+        if c > 1:
+            out[i, 1] = k * np.interp(t_warp, grid, X[i, 1])
+        for j in range(2, c):
+            out[i, j] = np.interp(t_warp, grid, X[i, j])
     return out + rng.normal(0, JITTER, X.shape)
 
 
@@ -182,7 +189,9 @@ def _fit_predict(sub: pd.DataFrame, curves: pd.DataFrame, y_all: np.ndarray, a: 
     by_player = lambda p, g, n: np.bincount(g, weights=p, minlength=n) / np.bincount(g, minlength=n)
 
     F_tr, F_va = C_tr[:, 0], C_va[:, 0]
-    m = RidgeCV(alphas=np.logspace(-1, 6, 29)).fit(F_tr, r)
+    # 동일 선수의 1·2차 40야드 시도가 내부 검증에 섞이지 않도록 선수 단위 GroupKFold로 alpha를 선택한다
+    gkf = list(GroupKFold(n_splits=min(5, len(np.unique(g_tr)))).split(F_tr, r, groups=g_tr))
+    m = RidgeCV(alphas=np.logspace(-1, 6, 29), cv=gkf).fit(F_tr, r)
     out["곡선 50점 + Ridge"] = (by_player(m.predict(F_tr), g_tr, len(tr)) * sd + mu, by_player(m.predict(F_va), g_va, len(va)) * sd + mu_va)
     for name, kw in CNN_SETTINGS.items():
         nets = [fit_cnn(C_tr, r, g_tr, s, **kw) for s in SEEDS]
