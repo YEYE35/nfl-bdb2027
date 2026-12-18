@@ -248,12 +248,12 @@ ACCEL_GLITCH_YDS2 = 12.0       # a > 12.0 또는 a < 0 yd/s² 프레임 제거
 DECEL_GLITCH_YDS2 = 12.0       # |Δs/Δt| > 12.0 yd/s² 프레임 쌍은 감속 계산 제외
 
 # 컴바인 트라이얼 피처 상수
-MOTION_ONSET_SPEED = 0.5       # 움직임 시작 = 속도가 이 값을 처음 넘는 프레임 (yd/s)
+START_ALIGN_SPEED = 3.0        # 40야드 출발 기준점 = 최고속도 전 마지막으로 이 속도를 넘은 시점 (yd/s)
 COD_ANGLE_DEG = 60.0           # 방향 전환(Change of Direction)으로 셀 최소 각도
 FORTY_CURVE_SECONDS = 5.0      # 40야드 속도 곡선 길이 (시작점 이후, 초)
 FORTY_CURVE_POINTS = 50        # 리샘플링 점 수
-TEN_YD_SPLIT_MIN_CORR = 0.65   # t_10yd_from_onset 검증 합격선
-IFOREST_CONTAMINATION = 0.05   # Isolation Forest 이상치 비율
+CORE_MIN_RELIABILITY = 0.5     # 트래킹 핵심 피처: 반복 신뢰도 하한
+CORE_MAX_CORR = 0.8            # 트래킹 핵심 피처: 이 이상 상관이면 같은 정보로 보고 하나만 남김
 
 # 경기 타깃 상수
 MOVING_SPEED = 1.0             # g_s_mean_moving 계산 기준 (yd/s)
@@ -261,10 +261,17 @@ TOP_PERCENT_PLAYS = 5          # g_smax_top5pct_mean: 플레이 n개 중 상위 
 TOP_K_PLAYS = 5                # [구버전 정의] Stage 1 EDA 미리보기(01_eda_game) 전용. 정식 타깃에는 쓰지 않는다
 TARGET_SEASON_TYPES = ["REG", "POST"]   # 주 타깃 경기 유형 (민감도 버전: PRE 포함)
 MIN_PLAYS_EXPOSURE = 20        # 루키 REG+POST 트래킹 플레이 수 최소 노출 기준
+MIN_KPI_PLAYS = 20             # 포지션별 성과 지표(Z)를 쓰기 위한 최소 기록 수
 EXPOSURE_WEIGHT_K = 20.0       # 노출 신뢰도 가중치 w = n / (n + K)
 STARTER_TOP_FRACTION = 1 / 3   # 포지션 그룹 내 정규시즌 스냅 상위 비율 (D9)
 EXPLOSIVE_TOP_FRACTION = 0.20  # 절대/시즌 코호트 상위 20% 폭발적 신입 기준
 TRACKING_CHUNKSIZE = 1_000_000  # 경기 트래킹 CSV 청크 크기(행)
+
+# Stage 5 · 10 비지도 (아키타입)
+ARCHETYPE_K_RANGE = (2, 3, 4, 5, 6)   # 포지션별 K-Means / GMM 후보 군집 수
+GMM_PCA_VAR = 0.80                    # GMM 적합 전 PCA로 남길 누적 설명분산 (K-Means에는 안 씀)
+ARCHETYPE_MIN_CLUSTER_FRAC = 0.10     # 군집 최소 인원 = max(5명, 포지션 인원의 10%)
+FPCA_N_COMPONENTS = 3                 # 40야드 속도 곡선 FPCA 주성분 수
 
 # ============================================================
 # 4. 실험 · 분할 설정

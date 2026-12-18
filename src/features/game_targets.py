@@ -524,6 +524,38 @@ def build_rookie_athletic_targets(
 
 
 # =====================================================================
+# [데이터: 경기 단독] [단계: X -> Y -> Z의 Y와 Z 목록]
+#   Y = 실전 움직임(경기 트래킹에서 잰 속도·가속), Z = 실전 성과(출전량·생산성)
+# =====================================================================
+Y_TARGETS: dict[str, str] = {
+    "g_smax_top5pct_mean": "최고속도", "g_amax_p99": "최대 가속도 크기", "g_accel_tan_p99": "추진 가속",
+    "g_decel_tan_p99": "제동 감속", "g_centripetal_p99": "횡가속",
+}
+# 성과 지표: (설명, 해당 포지션, 기록 수 컬럼). 기록 수가 MIN_KPI_PLAYS보다 적으면 평균을 믿을 수 없어 비워 둔다
+Z_TARGETS: dict[str, tuple[str, tuple[str, ...], str | None]] = {
+    "rookie_snaps_reg": ("루키 정규시즌 스냅 수", tuple(config.POSITION_GROUPS), None),
+    "avg_epa_for_team": ("출전 중 우리 팀 기준 평균 EPA", tuple(config.POSITION_GROUPS), "epa_plays"),
+    "wrte_avg_separation": ("패스 순간 수비수와의 거리", ("WR", "TE"), "wrte_separation_plays"),
+    "wrte_target_rate": ("루트당 타깃 비율", ("WR", "TE"), "wrte_routes"),
+    "wrte_avg_yac_oe": ("기대 대비 캐치 후 야드", ("WR", "TE"), "wrte_yac_plays"),
+    "ol_pressure_allowed_rate": ("압박 허용률 (낮을수록 좋음)", ("OL",), "ol_pass_block_snaps"),
+    "ol_avg_peak_pressure_prob": ("최대 압박 허용 확률 (낮을수록 좋음)", ("OL",), "ol_pass_block_snaps"),
+    "dl_avg_get_off": ("스냅 후 출발 시간 (낮을수록 좋음)", ("DL",), "dl_get_off_plays"),
+    "dl_pressure_rate": ("패스러시 압박 성공률", ("DL",), "dl_rush_plays"),
+}
+
+
+def mask_low_exposure_kpi(role: pd.DataFrame) -> pd.DataFrame:
+    """기록이 적은 선수의 성과 평균을 결측으로 바꾼다 (스냅 수는 0도 의미가 있으므로 그대로 둔다)."""
+    out = role.copy()
+    for col, (_, _, n_col) in Z_TARGETS.items():
+        if n_col is not None:
+            out[n_col] = out[n_col].fillna(0).astype(int)
+            out[col] = out[col].where(out[n_col] >= config.MIN_KPI_PLAYS)
+    return out
+
+
+# =====================================================================
 # [데이터: 경기 단독] [단계: 타깃 생성 — 역할 · 주전 · 포지션별 NGS 생산성]
 # =====================================================================
 def build_rookie_role_targets(
@@ -532,7 +564,7 @@ def build_rookie_role_targets(
 ) -> pd.DataFrame:
     """player_play.csv에서 루키 스냅·주전(절대/코호트)·포지션별 NGS 생산성(T4)을 집계한다."""
     pp_cols = [
-        "game_id", "play_id", "nfl_id", "expected_points_added",
+        "game_id", "play_id", "nfl_id", "team_abbr", "possession_team", "expected_points_added", "pass_result",
         "route_ran", "target", "rec_yards", "yards_after_catch", "expected_yards_after_catch",
         "separation_at_pass_forward", "cushion",
         "pressure_allowed", "peak_pressure_probability_allowed", "pass_rushers_encountered",
@@ -543,6 +575,10 @@ def build_rookie_role_targets(
     pp = pp.merge(games[["game_id", "season", "season_type"]], on="game_id", how="left")
     pp = pp.merge(players[["nfl_id", "draft_year", "combine_position"]], on="nfl_id", how="left")
     rk = pp[pp["season"] == pp["draft_year"]].copy()
+    # 원본 EPA는 한 플레이의 모든 선수에게 "공격팀 기준" 값 하나가 들어 있다.
+    # 수비수는 부호를 뒤집어야 "클수록 우리 팀에 좋음"이 된다.
+    on_offense = rk["team_abbr"] == rk["possession_team"]
+    rk["epa_for_team"] = rk["expected_points_added"].where(on_offense, -rk["expected_points_added"])
 
     # 정규시즌 스냅 & 경기 수
     rk_reg = rk[rk["season_type"] == "REG"]
@@ -561,8 +597,8 @@ def build_rookie_role_targets(
     # -> 상위 1/3 컷과 중앙값을 Train 선수로만 정하는 RelativeTargetEncoder 로 분할 이후 생성
 
     # 포지션별 유효 NGS 생산성 지표 (REG+POST 기준, eda.md 3.5 TRUE 비율 근거)
-    epa_avg = rk_rp.groupby("nfl_id")["expected_points_added"].mean().rename("avg_epa_on_field")
-    role = role.merge(epa_avg, on="nfl_id", how="left")
+    epa = rk_rp.groupby("nfl_id").agg(avg_epa_for_team=("epa_for_team", "mean"), epa_plays=("epa_for_team", "count"))
+    role = role.merge(epa.reset_index(), on="nfl_id", how="left")
 
     # WR/TE 리시빙 생산성
     wrte = rk_rp[rk_rp["route_ran"].notna()].copy()
@@ -571,8 +607,10 @@ def build_rookie_role_targets(
         wrte_routes=("route_ran", "size"),
         wrte_target_rate=("target", lambda s: float(s.astype(float).mean())),
         wrte_avg_separation=("separation_at_pass_forward", "mean"),
+        wrte_separation_plays=("separation_at_pass_forward", "count"),
         wrte_avg_cushion=("cushion", "mean"),
         wrte_avg_yac_oe=("yac_oe", "mean"),
+        wrte_yac_plays=("yac_oe", "count"),
     )
     role = role.merge(wrte_agg, on="nfl_id", how="left")
 
@@ -586,10 +624,16 @@ def build_rookie_role_targets(
     role = role.merge(ol_agg, on="nfl_id", how="left")
 
     # DL 패스러시·폭발력(player_get_off) 생산성
-    dl_rp = rk_rp[rk_rp["combine_position"] == "DL"]
+    dl_rp = rk_rp[rk_rp["combine_position"] == "DL"].copy()
+    # 압박 성공률의 분모 = 패스 플레이에서 get-off가 기록된 플레이(패스러시). time_to_pressure는 압박에 성공했을 때만 있다
+    rush = dl_rp["pass_result"].notna() & dl_rp["player_get_off"].notna()
+    dl_rp["pressured"] = dl_rp["time_to_pressure"].notna().astype(float).where(rush)
     dl_agg = dl_rp.groupby("nfl_id").agg(
         dl_blitz_rate=("blitzing", lambda s: float(s.astype(float).mean())),
         dl_avg_get_off=("player_get_off", "mean"),
+        dl_get_off_plays=("player_get_off", "count"),
+        dl_pressure_rate=("pressured", "mean"),
+        dl_rush_plays=("pressured", "count"),
         dl_avg_time_to_pressure=("time_to_pressure", "mean"),
         dl_tackle_rate=("tackle", lambda s: float(s.astype(float).mean())),
     )
@@ -603,6 +647,7 @@ def build_rookie_role_targets(
     )
     role = role.merge(db_agg, on="nfl_id", how="left")
 
+    role = mask_low_exposure_kpi(role)
     print(
         f"[확인된 결과] T4 루키 역할·생산성 원본 값 생성: {len(role)}명 | "
         f"정규시즌 스냅 1회 이상={int((role['rookie_snaps_reg'] > 0).sum())}명 | "
@@ -612,6 +657,92 @@ def build_rookie_role_targets(
     return role
 
 
+# =====================================================================
+# [데이터: 경기 단독] [단계: 플레이 단위 값] 신뢰도와 Y → Z 분석(Stage 8)이 함께 쓴다
+# =====================================================================
+def _p99(x: pd.Series) -> float:
+    return float(np.nanpercentile(x.dropna(), 99)) if x.notna().any() else np.nan
+
+
+# Y 컬럼 -> (game_play_peaks의 플레이 단위 열, 선수 값으로 묶는 함수)
+Y_RAW = {
+    "g_smax_top5pct_mean": ("s_max", _top_percent_mean), "g_amax_p99": ("a_max", _p99), "g_accel_tan_p99": ("a_tan_pos_max", _p99),
+    "g_decel_tan_p99": ("a_tan_neg_max", _p99), "g_centripetal_p99": ("a_lat_max", _p99),
+}
+
+
+def load_z_plays(games: pd.DataFrame, players: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """성과 지표별 플레이 단위 값 (`nfl_id`, `game_id`, `v`). 루키 시즌 REG+POST, 기록 20개 이상인 선수만.
+
+    players: index가 `nfl_id`이고 `draft_year`, `combine_position`이 있는 표
+    """
+    cols = ["game_id", "nfl_id", "team_abbr", "possession_team", "expected_points_added", "pass_result", "route_ran", "target",
+            "separation_at_pass_forward", "yards_after_catch", "expected_yards_after_catch", "pass_rushers_encountered",
+            "pressure_allowed", "peak_pressure_probability_allowed", "player_get_off", "time_to_pressure"]
+    pp = pd.read_csv(config.RAW_FILES["player_play"], usecols=cols)
+    pp = pp[pp["nfl_id"].isin(players.index)].merge(games[["game_id", "season", "season_type"]], on="game_id")
+    pp = pp[(pp["season"] == pp["nfl_id"].map(players["draft_year"])) & pp["season_type"].isin(config.TARGET_SEASON_TYPES)]
+    epa, route, block = pp["expected_points_added"], pp["route_ran"].notna(), pp["pass_rushers_encountered"].notna()
+    raw = {
+        "avg_epa_for_team": epa.where(pp["team_abbr"] == pp["possession_team"], -epa),
+        "wrte_avg_separation": pp["separation_at_pass_forward"].where(route),
+        "wrte_target_rate": pp["target"].astype("float64").where(route),
+        "wrte_avg_yac_oe": (pp["yards_after_catch"] - pp["expected_yards_after_catch"]).where(route),
+        "ol_pressure_allowed_rate": pp["pressure_allowed"].astype("float64").where(block),
+        "ol_avg_peak_pressure_prob": pp["peak_pressure_probability_allowed"].where(block),
+        "dl_avg_get_off": pp["player_get_off"],
+        "dl_pressure_rate": pp["time_to_pressure"].notna().astype(float).where(pp["pass_result"].notna() & pp["player_get_off"].notna()),
+    }
+    out = {}
+    for c, v in raw.items():
+        d = pp.assign(v=v)[["nfl_id", "game_id", "v"]].dropna()
+        d = d[d["nfl_id"].map(players["combine_position"]).isin(Z_TARGETS[c][1])]
+        out[c] = d[d.groupby("nfl_id")["v"].transform("size") >= config.MIN_KPI_PLAYS]
+    return out
+
+
+# =====================================================================
+# [데이터: 경기 단독] [단계: 검증] Y와 Z의 반분 신뢰도
+# =====================================================================
+def game_target_reliability(
+    peaks: pd.DataFrame,
+    games: pd.DataFrame,
+    train: pd.DataFrame,
+    n_rep: int = 20,
+    seed: int = config.SEED,
+) -> pd.DataFrame:
+    """선수의 경기를 무작위로 반씩 나눠 지표를 두 번 계산하고, 포지션 내 상관으로 신뢰도를 잰다 (Spearman-Brown 보정).
+
+    신뢰도가 낮은 지표는 어떤 모델로도 잘 맞힐 수 없다. 타깃을 고를 때 예측 점수보다 먼저 본다.
+    스냅 수는 시즌 합계라 반으로 나눠 재는 대상이 아니어서 뺀다.
+
+    train: `nfl_id`, `combine_position`, `low_exposure`가 있는 Train 선수 표
+    """
+    info = train.set_index("nfl_id")
+    rng = np.random.default_rng(seed)
+
+    exposed = info.index[~info["low_exposure"]]
+    y = peaks[peaks["season_type"].isin(config.TARGET_SEASON_TYPES) & peaks["nfl_id"].isin(exposed)]
+    jobs = [("Y", c, label, y.assign(v=y[Y_RAW[c][0]]), Y_RAW[c][1]) for c, label in Y_TARGETS.items()]
+    jobs += [("Z", c, Z_TARGETS[c][0], d, "mean") for c, d in load_z_plays(games, info).items()]
+
+    rows = []
+    for role, col, label, d, fn in jobs:
+        games_of = d[["nfl_id", "game_id"]].drop_duplicates()
+        rs = []
+        for _ in range(n_rep):
+            g = games_of.assign(u=rng.random(len(games_of)))
+            g["half"] = g.groupby("nfl_id")["u"].rank(method="first").astype(int) % 2
+            z = d.merge(g[["nfl_id", "game_id", "half"]], on=["nfl_id", "game_id"]).groupby(["nfl_id", "half"])["v"].agg(fn).unstack().dropna()
+            z = z - z.groupby(info["combine_position"].reindex(z.index)).transform("mean")
+            c = float(z[0].corr(z[1]))
+            rs.append(2 * c / (1 + c) if c > 0 else c)
+        n_plays = d.groupby("nfl_id").size()
+        rows.append({"role": role, "column": col, "label": label, "n_players": len(n_plays),
+                     "median_plays": int(n_plays.median()), "reliability": round(float(np.mean(rs)), 3)})
+    return pd.DataFrame(rows).sort_values(["role", "reliability"], ascending=[True, False]).reset_index(drop=True)
+
+
 def run_game_targets(save: bool = True) -> dict[str, pd.DataFrame]:
     """Stage 3 전체 파이프라인 실행 및 Parquet 저장."""
     config.ensure_dirs()
@@ -619,14 +750,20 @@ def run_game_targets(save: bool = True) -> dict[str, pd.DataFrame]:
     peaks = stream_rookie_play_peaks(games, players)
     ath = build_rookie_athletic_targets(peaks, players)
     role = build_rookie_role_targets(games, players)
+    reliability = None
+    if config.TEST_IDS_PATH.exists():
+        test_ids = pd.read_csv(config.TEST_IDS_PATH)["nfl_id"]
+        reliability = game_target_reliability(peaks, games, ath[~ath["nfl_id"].isin(test_ids)])
 
     if save:
         peaks.to_parquet(config.PROCESSED_FILES["game_play_peaks"], index=False)
         ath.to_parquet(config.PROCESSED_FILES["game_rookie_athletic"], index=False)
         role.to_parquet(config.PROCESSED_FILES["game_rookie_role"], index=False)
+        if reliability is not None:
+            reliability.to_csv(config.TABLES_DIR / "3_target_reliability.csv", index=False)
         print("[확인된 결과] Stage 3 Parquet 3종 저장 완료 -> data/processed/")
 
-    return {"peaks": peaks, "athletic": ath, "role": role}
+    return {"peaks": peaks, "athletic": ath, "role": role, "reliability": reliability}
 
 
 if __name__ == "__main__":

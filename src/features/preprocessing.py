@@ -6,17 +6,25 @@
 3. 누수 없는 커스텀 scikit-learn Transformer
    - `WithinGroupZScoreAdder`: 포지션 내 + 시즌 코호트(draft_year × position) 내 상대 Z-score (Train-fit)
    - `WithinGroupMedianImputer`: 포지션 그룹별 중앙값 대치 (Train-fit)
-   - `DrillZScoreFeaturizer`: 동일 `drill_name` 대비 상대 운동능력 Z-score (Train-fit, 510명 전원 구제)
-   - `IsolationForestAnomalyAdder`: 다변량 이상치 점수 보조 피처 (Train-fit)
+   - `WithinGroupCenterer`: 수치 피처에서 포지션 중앙값을 빼 "같은 포지션 안에서의 차이"만 남김 (Train-fit)
 4. 재사용 전처리 파이프라인 팩토리 `build_preprocessor(mode="linear" | "tree", ...)`
 5. Train(408명) 5×5 층화 CV 기반 객관적 비교 함수 (이미 배운 Ridge/Lasso/ElasticNet/PCA 사용)
    - 결측치 방식 비교: `group_median` vs `knn` vs `mice`
    - 스케일링 방식 비교: `standard` vs `robust` vs `yeo_johnson`
-   - 피처 세트 비교: `FS-Trad` vs `FS-Phys` vs `FS-Biomech` vs `FS-Full`
+   - 포지션 중심화 비교: X와 y에서 포지션 차이를 빼기 전 vs 뺀 뒤
+   - 피처 세트 비교: `FS-Trad` vs `FS-Core` vs `FS-Phys` vs `FS-Biomech` vs `FS-Full`
    - PCA 설명분산 & Lasso/ElasticNet 생존 피처 점검
    - 모든 비교는 같은 25개 fold의 점수를 짝지어(paired) 기준 설정 대비 차이와 보정 표준오차로 판정
 
+2026-12-18에 드릴별 Z-score(빼도 점수가 같음)와 Isolation Forest 점수(어느 모델에도 안 씀)를 뺐다. 포지션·코호트 Z-score는
+남긴다. 빼면 최대 가속도의 기준 모델(FS-Trad + Ridge)이 포지션 내 R² 0.140 -> 0.059로 확실히 나빠진다.
+
+X -> Y -> Z 구조:
+- X(컴바인 움직임) · Y(실전 움직임) · Z(실전 성과) · W(드래프트 결과, 사후 분석용)의 컬럼 목록은
+  `xyz_columns()`, 선수별로 나눈 표는 `split_xyz()`로 얻는다.
+
 절대 준수 규칙:
+- `sub_position`은 NFL 등록 포지션(드래프트 이후 정보)에서 만든 값이라 입력 피처 X에 포함하지 않는다.
 - `draft_round`, `draft_overall_pick`, `draft_tier`는 입력 피처 X에 절대 포함하지 않는다.
 - 모든 Transformer는 CV 폴드의 Train 데이터에서만 `fit`하고 Validation/Test에는 `transform`만 수행한다.
 - 상대 기준 타깃(`*_cohort_z`, `*_pct`, `starter_flag` 등)도 같은 원칙: `RelativeTargetEncoder`를
@@ -24,24 +32,27 @@
 """
 from __future__ import annotations
 
+import warnings
 from typing import Literal
 
 import numpy as np
 import pandas as pd
+from joblib import Parallel, delayed
 from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.compose import ColumnTransformer
 from sklearn.decomposition import PCA
-from sklearn.ensemble import IsolationForest
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401
 from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
 from sklearn.linear_model import ElasticNetCV, LassoCV, Ridge, RidgeCV
 from sklearn.metrics import mean_absolute_error, r2_score
-from sklearn.model_selection import LeaveOneGroupOut, RepeatedStratifiedKFold, StratifiedShuffleSplit
+from sklearn.model_selection import RepeatedStratifiedKFold, StratifiedShuffleSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, PowerTransformer, RobustScaler, StandardScaler
 
 from src import config
 from src.features.game_targets import (
+    Y_TARGETS,
+    Z_TARGETS,
     RelativeTargetEncoder,
     check_relative_labels_ignore_holdout,
     relative_label_base,
@@ -62,8 +73,8 @@ FEATURE_GROUPS: dict[str, list[str]] = {
         "miss_forty", "miss_three_cone", "miss_short_shuttle", "miss_bench_reps",
     ],
     "biomech_40": [
-        "tr40_smax_best", "tr40_smax_mean", "tr40_a_pos_best",
-        "tr40_t5yd_best", "tr40_t10yd_best", "tr40_t20yd_best", "tr40_fly10_30_best",
+        "tr40_smax_best", "tr40_smax_mean", "tr40_a_pos_mean",
+        "tr40_t5yd_mean", "tr40_t10yd_mean", "tr40_t20yd_mean", "tr40_fly10_30_best",
         "tr40_fv_vmax", "tr40_fv_tau", "tr40_fv_a0", "tr40_fv_pmax_rel", "tr40_fv_pmax_abs_w",
         "tr40_late_retention",
     ],
@@ -74,8 +85,12 @@ FEATURE_GROUPS: dict[str, list[str]] = {
         "skill_path_eff_mean", "skill_cod_frames_mean", "skill_turn_deg_mean",
         "comb_any_smax_max", "comb_any_a_pos_max", "comb_any_decel_max", "comb_any_a_lat_max",
     ],
+    # 경기 결과를 보지 않고 고른 트래킹 핵심 피처: 반복 신뢰도 0.5 이상 + 공식 40야드와 겹치지 않음
+    # (combine_fe.mark_core_tracking 규칙, reports/tables/2_feature_reliability.csv의 core 열과 같아야 한다)
+    "core_tracking": ["tr40_t10yd_mean", "tr40_fv_tau", "skill_smax_mean", "skill_smax_max", "skill_smax_p90"],
+    "core_meta": ["draft_age", "is_power5"],
     "ngs_num": config.NGS_COLS,
-    "cat_cols": ["combine_position", "sub_position"],
+    "cat_cols": ["combine_position"],
 }
 
 ZSCORE_CORE_COLS = [
@@ -87,15 +102,16 @@ ZSCORE_CORE_COLS = [
 
 
 def get_feature_columns(
-    feature_set: Literal["FS-Trad", "FS-Phys", "FS-Biomech", "FS-Full"] = "FS-Biomech",
+    feature_set: Literal["FS-Trad", "FS-Core", "FS-Phys", "FS-Biomech", "FS-Full"] = "FS-Biomech",
 ) -> tuple[list[str], list[str]]:
     """피처 세트별 (수치형 컬럼 목록, 범주형 컬럼 목록)을 반환하고 드래프트 누수를 차단한다."""
     num: list[str] = list(FEATURE_GROUPS["trad_num"])
     cat: list[str] = ["combine_position"]
 
+    if feature_set == "FS-Core":
+        num += FEATURE_GROUPS["core_meta"] + FEATURE_GROUPS["core_tracking"]
     if feature_set in ("FS-Phys", "FS-Biomech", "FS-Full"):
         num += FEATURE_GROUPS["phys_meta_num"] + FEATURE_GROUPS["missing_flags"]
-        cat = list(FEATURE_GROUPS["cat_cols"])
     if feature_set in ("FS-Biomech", "FS-Full"):
         num += FEATURE_GROUPS["biomech_40"] + FEATURE_GROUPS["biomech_rescue_skill"]
     if feature_set == "FS-Full":
@@ -104,9 +120,60 @@ def get_feature_columns(
     # 중복 제거 및 드래프트 결과 컬럼 금지 단언
     num = list(dict.fromkeys(num))
     cat = list(dict.fromkeys(cat))
-    forbidden_hit = set(num + cat).intersection(config.DRAFT_FORBIDDEN_FEATURE_COLS)
-    assert not forbidden_hit, f"치명적 누수 오류: 드래프트 결과 컬럼 포함됨 -> {forbidden_hit}"
+    forbidden_hit = set(num + cat).intersection(config.DRAFT_FORBIDDEN_FEATURE_COLS + ["sub_position"])
+    assert not forbidden_hit, f"치명적 누수 오류: 드래프트 이후 정보가 입력에 포함됨 -> {forbidden_hit}"
     return num, cat
+
+
+# =====================================================================
+# [데이터: 컴바인+경기 통합] [단계: X -> Y -> Z 컬럼 정의]
+# =====================================================================
+def xyz_columns() -> dict[str, list[str]]:
+    """역할별 컬럼 목록. X는 드래프트 전에 아는 값만, W는 드래프트 결과라 사후 분석에만 쓴다."""
+    x = get_feature_columns("FS-Biomech")[0]
+    return {
+        "X": list(dict.fromkeys(x + FEATURE_GROUPS["core_tracking"])),
+        "X_core": get_feature_columns("FS-Core")[0],
+        "X_benchmark": list(FEATURE_GROUPS["ngs_num"]),
+        "Y": list(Y_TARGETS),
+        "Z": list(Z_TARGETS),
+        "W": ["draft_round", "draft_overall_pick", "draft_tier"],
+    }
+
+
+def split_xyz(df: pd.DataFrame, core: bool = False) -> dict[str, pd.DataFrame]:
+    """선수 표를 X·Y·Z·W로 나눈다 (index = nfl_id). core=True면 X를 핵심 피처만 담는다.
+
+    Y는 노출 20플레이 미만 선수를 비워 둔다. Z의 성과 평균은 Stage 3에서 이미 기록 20개 미만을 비웠다.
+    원본 단위 그대로이므로, 대치·중심화·스케일링은 `build_preprocessor()`로 학습 폴드에서만 fit 한다.
+    """
+    cols, d = xyz_columns(), df.set_index("nfl_id")
+    info = d[["display_name", "draft_year", "combine_position", "sub_position", "low_exposure"]]
+    return {
+        "info": info,
+        "X": d[cols["X_core"] if core else cols["X"]],
+        "Y": d[cols["Y"]].where(~d["low_exposure"]),
+        "Z": d[cols["Z"]],
+        "W": d[cols["W"]],
+    }
+
+
+def xyz_dictionary(train_df: pd.DataFrame) -> pd.DataFrame:
+    """X·Y·Z 각 컬럼의 사용 가능 인원과 신뢰도를 한 표로 모은다 (Train 선수 기준)."""
+    cols, parts = xyz_columns(), split_xyz(train_df)
+    rel_x = pd.read_csv(config.TABLES_DIR / "2_feature_reliability.csv").set_index("feature")
+    rel_t = pd.read_csv(config.TABLES_DIR / "3_target_reliability.csv").set_index("column")
+    labels = {**Y_TARGETS, **{k: v[0] for k, v in Z_TARGETS.items()}}
+    rows = []
+    for role in ("X", "Y", "Z"):
+        for c in cols[role]:
+            rel = rel_x["reliability"].get(c) if role == "X" else rel_t["reliability"].get(c)
+            rows.append({
+                "role": role, "column": c, "label": labels.get(c, ""), "n_train": int(parts[role][c].notna().sum()),
+                "positions": "·".join(Z_TARGETS[c][1]) if role == "Z" else "전체",
+                "reliability": rel, "core": c in cols["X_core"] if role == "X" else "",
+            })
+    return pd.DataFrame(rows)
 
 
 # =====================================================================
@@ -140,7 +207,6 @@ def build_master_table(save: bool = True) -> pd.DataFrame:
 # =====================================================================
 # [데이터: 컴바인+경기 통합] [단계: 데이터 분할 (누수 차단)]
 #   - 포지션 × 드래프트 티어 층화 80/20 고정 테스트 분할 (test_ids.csv)
-#   - 시즌 코호트 시간적 일반화 CV (LeaveOneGroupOut on draft_year)
 # =====================================================================
 def create_or_load_test_split(
     master: pd.DataFrame,
@@ -172,18 +238,11 @@ def create_or_load_test_split(
     return train_df, test_df
 
 
-def get_temporal_cv_splits(df: pd.DataFrame) -> list[tuple[np.ndarray, np.ndarray]]:
-    """드래프트 시즌(2023/2024/2025) 기준 Leave-One-Draft-Year-Out 분할을 반환한다."""
-    logo = LeaveOneGroupOut()
-    return list(logo.split(df, groups=df["draft_year"]))
-
-
 # =====================================================================
-# [데이터: 컴바인+경기 통합] [단계: 누수 방지 커스텀 Transformer 4종]
+# [데이터: 컴바인+경기 통합] [단계: 누수 방지 커스텀 Transformer 3종]
 #   1) WithinGroupZScoreAdder  : 포지션 내 + 시즌 코호트 내 Z-score (Train-fit)
-#   2) DrillZScoreFeaturizer   : 동일 drill_name 대비 상대 운동능력 Z-score (Train-fit)
-#   3) WithinGroupMedianImputer: 포지션 그룹별 중앙값 대치 (Train-fit)
-#   4) IsolationForestAnomalyAdder: 다변량 이상치 점수 보조 피처 (Train-fit)
+#   2) WithinGroupMedianImputer: 포지션 그룹별 중앙값 대치 (Train-fit)
+#   3) WithinGroupCenterer     : 포지션 중앙값을 빼서 포지션 안의 차이만 남김 (Train-fit)
 # =====================================================================
 class WithinGroupZScoreAdder(BaseEstimator, TransformerMixin):
     """Train 통계만 사용해 포지션 내 & 시즌 코호트(draft_year×position) 내 Z-score 피처를 추가한다."""
@@ -261,72 +320,6 @@ class WithinGroupZScoreAdder(BaseEstimator, TransformerMixin):
         return pd.concat([out, pd.DataFrame(new_cols, index=X.index)], axis=1)
 
 
-class DrillZScoreFeaturizer(BaseEstimator, TransformerMixin):
-    """Train 선수 트라이얼로만 `drill_name`별 평균·표준편차를 fit하여 동일 드릴 대비 상대 실력을 산출한다.
-
-    모든 510명이 트라이얼을 보유하므로, 전통 드릴을 포기(결측)한 선수를 공정하게 구제하는 핵심 피처다.
-    """
-
-    def __init__(
-        self,
-        trials_df: pd.DataFrame,
-        metrics: tuple[str, ...] = ("s_max", "a_tan_pos_max", "a_tan_neg_max", "a_lat_max"),
-    ):
-        self.trials_df = trials_df
-        self.metrics = metrics
-
-    def fit(self, X: pd.DataFrame, y=None):
-        train_ids = set(X["nfl_id"])
-        valid = self.trials_df[
-            (~self.trials_df["flag_truncated"])
-            & (~self.trials_df["flag_glitch"])
-            & (self.trials_df["nfl_id"].isin(train_ids))
-        ]
-        self.drill_stats_: dict[str, dict[str, tuple[float, float]]] = {}
-        self.global_stats_: dict[str, tuple[float, float]] = {}
-
-        for m in self.metrics:
-            gm = float(valid[m].mean()) if valid[m].notna().any() else 0.0
-            gs = float(valid[m].std()) if valid[m].notna().sum() > 1 else 1.0
-            if not np.isfinite(gs) or gs < 1e-6:
-                gs = 1.0
-            self.global_stats_[m] = (gm, gs)
-            self.drill_stats_[m] = {}
-            for dname, sub in valid.groupby("drill_name")[m]:
-                if sub.notna().sum() >= 5 and sub.std() > 1e-6:
-                    self.drill_stats_[m][dname] = (float(sub.mean()), float(sub.std()))
-                else:
-                    self.drill_stats_[m][dname] = (gm, gs)
-        return self
-
-    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        out = X.copy()
-        target_ids = set(X["nfl_id"])
-        valid = self.trials_df[
-            (~self.trials_df["flag_truncated"])
-            & (~self.trials_df["flag_glitch"])
-            & (self.trials_df["nfl_id"].isin(target_ids))
-        ].copy()
-
-        z_cols = []
-        for m in self.metrics:
-            gm, gs = self.global_stats_[m]
-            means = valid["drill_name"].map(lambda d: self.drill_stats_[m].get(d, (gm, gs))[0])
-            stds = valid["drill_name"].map(lambda d: self.drill_stats_[m].get(d, (gm, gs))[1])
-            col_z = f"_dz_{m}"
-            valid[col_z] = (valid[m] - means) / stds
-            z_cols.append(col_z)
-
-        # 스킬 드릴 우선, 전체 트라이얼 폴백으로 선수별 평균 상대 실력 집계
-        agg_all = valid.groupby("nfl_id")[z_cols].mean()
-        agg_all.columns = [f"drill_z_{m}_mean" for m in self.metrics]
-        agg_all["drill_z_composite"] = agg_all.mean(axis=1)
-
-        merged = X[["nfl_id"]].merge(agg_all, on="nfl_id", how="left").drop(columns=["nfl_id"])
-        merged.index = X.index
-        return pd.concat([out, merged], axis=1)
-
-
 class WithinGroupMedianImputer(BaseEstimator, TransformerMixin):
     """Train 포지션 그룹별 중앙값으로 결측치를 대치한다 (전체 중앙값의 포지션 편향 방지)."""
 
@@ -360,25 +353,31 @@ class WithinGroupMedianImputer(BaseEstimator, TransformerMixin):
         return out
 
 
-class IsolationForestAnomalyAdder(BaseEstimator, TransformerMixin):
-    """대치·스케일링된 수치 행렬에 Isolation Forest 이상치 점수를 보조 피처로 추가한다."""
+class WithinGroupCenterer(BaseEstimator, TransformerMixin):
+    """Train 포지션별 중앙값을 빼서 "같은 포지션 안에서의 차이"만 남긴다.
 
-    def __init__(self, contamination: float = config.IFOREST_CONTAMINATION, random_state: int = config.SEED):
-        self.contamination = contamination
-        self.random_state = random_state
+    이 프로젝트의 질문은 "같은 포지션 안에서 컴바인이 실전을 설명하는가"이므로, 포지션 차이(WR은 빠르고 OL은 느리다)가
+    계수에 섞이지 않게 한다. 모델을 포지션마다 따로 만들지 않고도(포지션당 20~71명) 전체 표본으로 추정할 수 있다.
+    y에서도 포지션 평균을 빼야 짝이 맞는다(한쪽만 빼면 계수가 0 쪽으로 눌린다).
+    점수가 항상 오르는 것은 아니다. 타깃별 차이는 `compare_centering_cv` 표를 본다.
+    """
 
-    def fit(self, X: np.ndarray, y=None):
-        self.iso_ = IsolationForest(
-            n_estimators=200,
-            contamination=self.contamination,
-            random_state=self.random_state,
-        )
-        self.iso_.fit(X)
+    def __init__(self, value_cols: list[str], group_col: str = "combine_position"):
+        self.value_cols = value_cols
+        self.group_col = group_col
+
+    def fit(self, X: pd.DataFrame, y=None):
+        self.active_cols_ = [c for c in self.value_cols if c in X.columns]
+        num = X[self.active_cols_].astype(np.float64)
+        self.global_medians_ = num.median().fillna(0.0)
+        self.group_medians_ = num.groupby(X[self.group_col]).median().fillna(self.global_medians_)
         return self
 
-    def transform(self, X: np.ndarray) -> np.ndarray:
-        score = (-self.iso_.decision_function(X)).reshape(-1, 1)
-        return np.hstack([X, score])
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        out = X.copy()
+        med = self.group_medians_.reindex(X[self.group_col]).fillna(self.global_medians_).to_numpy()
+        out[self.active_cols_] = X[self.active_cols_].to_numpy(dtype=np.float64) - med
+        return out
 
 
 class _ColumnSelector(BaseEstimator, TransformerMixin):
@@ -389,11 +388,8 @@ class _ColumnSelector(BaseEstimator, TransformerMixin):
         self.cat_cols = cat_cols
 
     def fit(self, X: pd.DataFrame, y=None):
-        # Z-score / Drill-Z 로 동적 추가된 컬럼도 자동 포함
-        extra_num = [
-            c for c in X.columns
-            if c.startswith("zpos_") or c.startswith("zcoh_") or c.startswith("drill_z_")
-        ]
+        # 앞 단계에서 추가된 Z-score 열도 함께 넣는다
+        extra_num = [c for c in X.columns if c.startswith(("zpos_", "zcoh_"))]
         self.selected_num_ = list(dict.fromkeys([c for c in self.num_cols if c in X.columns] + extra_num))
         self.selected_cat_ = [c for c in self.cat_cols if c in X.columns]
         return self
@@ -412,14 +408,12 @@ class _MatrixBlockPreprocessor(BaseEstimator, TransformerMixin):
         mode: Literal["linear", "tree"] = "linear",
         imputer: Literal["group_median", "knn", "mice", "none"] = "group_median",
         scaler: Literal["standard", "robust", "yeo_johnson", "none"] = "robust",
-        add_iso_score: bool = False,
     ):
         self.num_cols = num_cols
         self.cat_cols = cat_cols
         self.mode = mode
         self.imputer = imputer
         self.scaler = scaler
-        self.add_iso_score = add_iso_score
 
     def _make_scaler(self):
         if self.scaler == "standard":
@@ -453,14 +447,13 @@ class _MatrixBlockPreprocessor(BaseEstimator, TransformerMixin):
         self.fallback_imp_ = None
 
         if self.mode == "tree" and self.imputer == "none":
-            X_num_proc = X_num
+            X_num_imp = None   # 결측을 그대로 둔다
         elif self.imputer == "knn":
             self.pre_scaler_ = RobustScaler().fit(X_num)
             X_num_sc = self.pre_scaler_.transform(X_num)
             X_joint = np.hstack([X_num_sc, X_cat * 2.0])  # 포지션 가중치 부여로 같은 포지션 이웃 우선
             self.multi_imp_ = KNNImputer(n_neighbors=7, weights="distance").fit(X_joint)
             X_num_imp = self.pre_scaler_.inverse_transform(self.multi_imp_.transform(X_joint)[:, : X_num.shape[1]])
-            X_num_proc = self.final_scaler_.fit_transform(X_num_imp) if self.final_scaler_ != "passthrough" else X_num_imp
         elif self.imputer == "mice":
             # 스케일 차이(예: 파워 5000 vs 10yd 1.6)로 인한 수렴 불안정을 막기 위해 사전 RobustScaler 적용
             self.pre_scaler_ = RobustScaler().fit(X_num)
@@ -475,20 +468,15 @@ class _MatrixBlockPreprocessor(BaseEstimator, TransformerMixin):
                 initial_strategy="median",
             ).fit(X_joint)
             X_num_imp = self.pre_scaler_.inverse_transform(self.multi_imp_.transform(X_joint)[:, : X_num.shape[1]])
-            X_num_proc = self.final_scaler_.fit_transform(X_num_imp) if self.final_scaler_ != "passthrough" else X_num_imp
         else:
             # group_median 또는 simple fallback
             self.fallback_imp_ = SimpleImputer(strategy="median").fit(X_num)
             X_num_imp = self.fallback_imp_.transform(X_num)
-            X_num_proc = self.final_scaler_.fit_transform(X_num_imp) if self.final_scaler_ != "passthrough" else X_num_imp
-
-        X_mat = np.hstack([X_num_proc, X_cat])
-        self.iso_ = None
-        if self.add_iso_score and not np.isnan(X_mat).any():
-            self.iso_ = IsolationForestAnomalyAdder().fit(X_mat)
+        if X_num_imp is not None and self.final_scaler_ != "passthrough":
+            self.final_scaler_.fit(X_num_imp)
 
         cat_names = list(self.ohe_.get_feature_names_out(self.cat_cols_)) if self.cat_cols_ else []
-        self.feature_names_out_ = list(self.num_cols_) + cat_names + (["iso_anomaly_score"] if self.iso_ else [])
+        self.feature_names_out_ = list(self.num_cols_) + cat_names
         return self
 
     def transform(self, X: pd.DataFrame) -> np.ndarray:
@@ -515,10 +503,7 @@ class _MatrixBlockPreprocessor(BaseEstimator, TransformerMixin):
             X_num_imp = self.fallback_imp_.transform(X_num)
             X_num_proc = self.final_scaler_.transform(X_num_imp) if self.final_scaler_ != "passthrough" else X_num_imp
 
-        X_mat = np.hstack([X_num_proc, X_cat])
-        if self.iso_ is not None:
-            X_mat = self.iso_.transform(X_mat)
-        return X_mat
+        return np.hstack([X_num_proc, X_cat])
 
     def get_feature_names_out(self) -> list[str]:
         return list(self.feature_names_out_)
@@ -528,25 +513,30 @@ class _MatrixBlockPreprocessor(BaseEstimator, TransformerMixin):
 # [데이터: 컴바인+경기 통합] [단계: 최종 재사용 파이프라인 빌더]
 # =====================================================================
 def build_preprocessor(
-    feature_set: Literal["FS-Trad", "FS-Phys", "FS-Biomech", "FS-Full"] = "FS-Biomech",
+    feature_set: Literal["FS-Trad", "FS-Core", "FS-Phys", "FS-Biomech", "FS-Full"] = "FS-Biomech",
     mode: Literal["linear", "tree"] = "linear",
     imputer: Literal["group_median", "knn", "mice", "none"] | None = None,
     scaler: Literal["standard", "robust", "yeo_johnson", "none"] | None = None,
     add_within_z: bool = True,
     add_cohort_z: bool = True,
-    trials_df: pd.DataFrame | None = None,
-    add_iso_score: bool = False,
+    center: bool | None = None,
 ) -> Pipeline:
-    """선형 계열(`mode='linear'`) 및 트리 계열(`mode='tree'`) 전처리 Pipeline을 생성한다."""
+    """선형 계열(`mode='linear'`) 및 트리 계열(`mode='tree'`) 전처리 Pipeline을 생성한다.
+
+    center: 수치 피처에서 포지션 중앙값을 뺄지 여부. 기본값은 선형이면 True, 트리면 False.
+    True로 만든 X는 y에서도 포지션 평균을 뺀 모델과 짝지어 쓴다 (`evaluate_pipeline_cv` 참고).
+    """
     num_cols, cat_cols = get_feature_columns(feature_set)
     if imputer is None:
         imputer = "group_median" if mode == "linear" else "none"
     if scaler is None:
         scaler = "robust" if mode == "linear" else "none"
+    if center is None:
+        center = mode == "linear"
 
     steps: list[tuple[str, BaseEstimator]] = []
-    if trials_df is not None and feature_set in ("FS-Biomech", "FS-Full"):
-        steps.append(("drill_z", DrillZScoreFeaturizer(trials_df=trials_df)))
+    if center:
+        steps.append(("center", WithinGroupCenterer(num_cols)))
     if add_within_z:
         z_cols = [c for c in ZSCORE_CORE_COLS if c in num_cols]
         if z_cols:
@@ -563,7 +553,6 @@ def build_preprocessor(
             mode=mode,
             imputer=imputer,
             scaler=scaler,
-            add_iso_score=add_iso_score,
         ),
     ))
     return Pipeline(steps)
@@ -603,6 +592,8 @@ def evaluate_pipeline_cv(
     """Train 데이터 내부에서 5×5 Repeated Stratified CV로 RidgeCV 성능을 평가한다.
 
     - 상대 기준 타깃(예: `g_smax_top5pct_mean_cohort_z`)은 fold마다 학습 fold로만 기준을 fit 한다.
+    - `preprocessor_kwargs["center"]`가 True(선형 기본값)면 X에서 포지션 중앙값을, y에서 포지션 평균을 빼고 학습한 뒤
+      예측에 평균을 다시 더한다. 두 기준값 모두 학습 fold에서만 구한다.
     - 반환값에는 요약(평균·표준편차)과 함께 fold별 점수 배열(`*_folds`)이 들어 있어,
       설정끼리 같은 fold 점수를 짝지어 비교할 수 있다.
     """
@@ -619,26 +610,38 @@ def evaluate_pipeline_cv(
         random_state=config.SEED,
     )
 
-    r2_all_list, r2_within_list, mae_list = [], [], []
     alphas = np.logspace(-2, 4, 25)
+    center = preprocessor_kwargs.get("center")
+    if center is None:
+        center = preprocessor_kwargs.get("mode", "linear") == "linear"
 
-    for tr_idx, va_idx in rskf.split(sub, pos):
+    def one_fold(tr_idx, va_idx):
         X_tr, X_va = sub.iloc[tr_idx], sub.iloc[va_idx]
         y_tr, y_va = _relative_or_raw_target(X_tr, [X_tr, X_va], target_col)
         keep_tr, keep_va = np.isfinite(y_tr), np.isfinite(y_va)
         X_tr, y_tr = X_tr[keep_tr], y_tr[keep_tr]
         X_va, y_va = X_va[keep_va], y_va[keep_va]
 
+        mu_tr, mu_va = np.zeros(len(X_tr)), np.zeros(len(X_va))
+        if center:
+            mu = pd.Series(y_tr).groupby(X_tr["combine_position"].to_numpy()).mean()
+            mu_tr, mu_va = (f["combine_position"].map(mu).to_numpy() for f in (X_tr, X_va))
         pipe = Pipeline([
             ("prep", build_preprocessor(**preprocessor_kwargs)),
             ("model", RidgeCV(alphas=alphas)),
         ])
-        pipe.fit(X_tr, y_tr)
-        pred = pipe.predict(X_va)
+        with warnings.catch_warnings():
+            # MICE는 10회 반복 안에 수렴 기준을 채우지 못해 fold마다 같은 경고를 낸다 (비교 결과 해석은 README 4.3절)
+            warnings.simplefilter("ignore", ConvergenceWarning)
+            pred = pipe.fit(X_tr, y_tr - mu_tr).predict(X_va) + mu_va
+        return (
+            r2_score(y_va, pred),
+            _within_group_r2(y_va, pred, X_va["combine_position"].to_numpy()),
+            mean_absolute_error(y_va, pred),
+        )
 
-        r2_all_list.append(r2_score(y_va, pred))
-        r2_within_list.append(_within_group_r2(y_va, pred, X_va["combine_position"].to_numpy()))
-        mae_list.append(mean_absolute_error(y_va, pred))
+    scores = Parallel(n_jobs=-1)(delayed(one_fold)(a, b) for a, b in rskf.split(sub, pos))
+    r2_all_list, r2_within_list, mae_list = (list(v) for v in zip(*scores))
 
     return {
         "n_train_eval": len(sub),
@@ -739,15 +742,38 @@ def _run_comparison(
     return df_res
 
 
+def compare_centering_cv(
+    train_df: pd.DataFrame,
+    targets: tuple[str, ...] = tuple(Y_TARGETS),
+    feature_sets: tuple[str, ...] = ("FS-Trad", "FS-Biomech"),
+) -> pd.DataFrame:
+    """[단계: 포지션 중심화 비교] 포지션 차이를 빼지 않음(기준) vs X와 y에서 모두 뺌 — Y 5종, 같은 25개 fold 짝지은 비교."""
+    tables = []
+    for tgt in targets:
+        for fs in feature_sets:
+            kw = dict(feature_set=fs, mode="linear", imputer="group_median", scaler="robust")
+            t = _run_comparison("centering", tgt, {"빼지 않음": {**kw, "center": False}, "X·y에서 뺌": {**kw, "center": True}},
+                                "빼지 않음", train_df, "centering")
+            t.insert(1, "feature_set", fs)
+            t.attrs["fold_scores"]["config"] = fs + " | " + t.attrs["fold_scores"]["config"]
+            tables.append(t)
+    fold_scores = pd.concat([t.attrs["fold_scores"] for t in tables], ignore_index=True)
+    for t in tables:
+        t.attrs = {}
+    df_res = pd.concat(tables, ignore_index=True)
+    df_res.attrs["fold_scores"] = fold_scores
+    print("[확인된 결과] 포지션 중심화 비교 (5×5 CV, Ridge, 기준=빼지 않음):")
+    print(df_res.to_string(index=False))
+    return df_res
+
+
 def compare_imputers_cv(
     train_df: pd.DataFrame,
-    trials_df: pd.DataFrame,
     target_col: str = "g_smax_top5pct_mean",
 ) -> pd.DataFrame:
     """[단계: 결측 방식 비교] group_median(기준) vs knn vs mice — 같은 25개 fold 짝지은 비교."""
     configs = {
-        imp: dict(feature_set="FS-Biomech", mode="linear", imputer=imp,
-                  scaler="robust", trials_df=trials_df)
+        imp: dict(feature_set="FS-Biomech", mode="linear", imputer=imp, scaler="robust")
         for imp in ("group_median", "knn", "mice")
     }
     df_res = _run_comparison("imputer", target_col, configs, "group_median", train_df, "imputer")
@@ -758,14 +784,12 @@ def compare_imputers_cv(
 
 def compare_scalers_cv(
     train_df: pd.DataFrame,
-    trials_df: pd.DataFrame,
     target_col: str = "g_smax_top5pct_mean",
     imputer: str = "group_median",
 ) -> pd.DataFrame:
     """[단계: 스케일링 비교] robust(기준) vs standard vs yeo_johnson — 같은 25개 fold 짝지은 비교."""
     configs = {
-        sc: dict(feature_set="FS-Biomech", mode="linear", imputer=imputer,
-                 scaler=sc, trials_df=trials_df)
+        sc: dict(feature_set="FS-Biomech", mode="linear", imputer=imputer, scaler=sc)
         for sc in ("robust", "standard", "yeo_johnson")
     }
     df_res = _run_comparison("scaler", target_col, configs, "robust", train_df, "scaler")
@@ -776,19 +800,17 @@ def compare_scalers_cv(
 
 def compare_feature_sets_cv(
     train_df: pd.DataFrame,
-    trials_df: pd.DataFrame,
-    targets: tuple[str, ...] = ("g_smax_top5pct_mean", "g_smax_top5pct_mean_cohort_z"),
+    targets: tuple[str, ...] = tuple(Y_TARGETS) + ("g_smax_top5pct_mean_cohort_z",),
 ) -> pd.DataFrame:
-    """[단계: 피처 세트 비교] 타깃마다 FS-Trad(기준) → FS-Full 짝지은 비교.
+    """[단계: 피처 세트 비교] 타깃마다 FS-Trad(기준)와 나머지 세트의 짝지은 비교.
 
     코호트 상대 타깃은 fold마다 학습 fold로만 기준을 잡는다 (evaluate_pipeline_cv 참고).
     """
     tables = []
     for tgt in targets:
         configs = {
-            fs: dict(feature_set=fs, mode="linear", imputer="group_median",
-                     scaler="robust", trials_df=trials_df)
-            for fs in ("FS-Trad", "FS-Phys", "FS-Biomech", "FS-Full")
+            fs: dict(feature_set=fs, mode="linear", imputer="group_median", scaler="robust")
+            for fs in ("FS-Trad", "FS-Core", "FS-Phys", "FS-Biomech", "FS-Full")
         }
         tables.append(_run_comparison("feature_set", tgt, configs, "FS-Trad", train_df, "feature_set"))
     fold_scores = pd.concat([t.attrs["fold_scores"] for t in tables], ignore_index=True)
@@ -796,14 +818,13 @@ def compare_feature_sets_cv(
         t.attrs = {}  # attrs 안의 DataFrame 때문에 pd.concat 이 attrs 비교에서 실패하지 않도록 비운다
     df_res = pd.concat(tables, ignore_index=True)
     df_res.attrs["fold_scores"] = fold_scores
-    print("[확인된 결과] 피처 세트별 성능 비교 (기준=FS-Trad, 절대 타깃 vs 시즌 코호트 상대 타깃):")
+    print("[확인된 결과] 피처 세트별 성능 비교 (기준=FS-Trad, Y 5종 + 시즌 코호트 상대 타깃):")
     print(df_res.to_string(index=False))
     return df_res
 
 
 def inspect_pca_and_lasso(
     train_df: pd.DataFrame,
-    trials_df: pd.DataFrame,
     target_col: str = "g_smax_top5pct_mean_cohort_z",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """[단계: 차원·피처 점검] 이미 배운 PCA 설명분산 및 Lasso/ElasticNet 생존 피처를 확인한다.
@@ -816,10 +837,10 @@ def inspect_pca_and_lasso(
     keep = np.isfinite(y)
     sub, y = sub[keep].reset_index(drop=True), y[keep]
 
-    prep = build_preprocessor(
-        feature_set="FS-Biomech", mode="linear", imputer="group_median",
-        scaler="robust", trials_df=trials_df, add_iso_score=True,
-    )
+    # X에서 포지션 중앙값을 빼므로 y도 포지션 평균을 뺀다 (코호트 Z는 이미 포지션 안의 상대값이라 거의 그대로다)
+    y = y - pd.Series(y).groupby(sub["combine_position"]).transform("mean").to_numpy()
+
+    prep = build_preprocessor(feature_set="FS-Biomech", mode="linear", imputer="group_median", scaler="robust")
     X_mat = prep.fit_transform(sub)
     feat_names = prep.named_steps["matrix"].get_feature_names_out()
 
@@ -862,25 +883,18 @@ def run_stage4(save_tables: bool = True) -> dict[str, pd.DataFrame]:
     config.ensure_dirs()
     master = build_master_table(save=True)
     train_df, test_df = create_or_load_test_split(master, overwrite=False)
-    trials = pd.read_parquet(config.PROCESSED_FILES["combine_trials"])
 
     # 타깃 누수 검증: 테스트 선수의 원본 타깃을 섞어도 Train 상대 라벨이 바뀌지 않아야 한다
     check_relative_labels_ignore_holdout(train_df, test_df)
     print("[확인된 결과] 상대 기준 타깃 교란 테스트 통과: 테스트 정답을 바꿔도 Train 라벨 불변")
 
     # 피처 누수 무결성 검증: Train fit -> Test transform 시 NaN/Inf 0건
-    prep_lin = build_preprocessor(
-        feature_set="FS-Biomech", mode="linear", imputer="group_median",
-        scaler="robust", trials_df=trials, add_iso_score=True,
-    )
+    prep_lin = build_preprocessor(feature_set="FS-Biomech", mode="linear", imputer="group_median", scaler="robust")
     X_tr_mat = prep_lin.fit_transform(train_df)
     X_te_mat = prep_lin.transform(test_df)
     assert np.isfinite(X_tr_mat).all() and np.isfinite(X_te_mat).all(), "Linear 파이프라인에 NaN/Inf 존재!"
 
-    prep_tree = build_preprocessor(
-        feature_set="FS-Biomech", mode="tree", imputer="none",
-        scaler="none", trials_df=trials,
-    )
+    prep_tree = build_preprocessor(feature_set="FS-Biomech", mode="tree", imputer="none", scaler="none")
     X_tr_tree = prep_tree.fit_transform(train_df)
     X_te_tree = prep_tree.transform(test_df)
     print(
@@ -888,26 +902,36 @@ def run_stage4(save_tables: bool = True) -> dict[str, pd.DataFrame]:
         f"Tree={X_tr_tree.shape}/{X_te_tree.shape} (네이티브 NaN 보존)"
     )
 
-    imp_tbl = compare_imputers_cv(train_df, trials)
-    sc_tbl = compare_scalers_cv(train_df, trials)
-    fs_tbl = compare_feature_sets_cv(train_df, trials)
-    pca_tbl, coef_tbl = inspect_pca_and_lasso(train_df, trials)
+    # 핵심 트래킹 피처 목록이 신뢰도 표의 규칙 결과와 같은지 확인
+    rel = pd.read_csv(config.TABLES_DIR / "2_feature_reliability.csv")
+    assert set(rel.loc[rel["core"], "feature"]) == set(FEATURE_GROUPS["core_tracking"]), "core_tracking이 신뢰도 규칙과 다름"
+    xyz_tbl = xyz_dictionary(train_df)
+
+    cen_tbl = compare_centering_cv(train_df)
+    imp_tbl = compare_imputers_cv(train_df)
+    sc_tbl = compare_scalers_cv(train_df)
+    fs_tbl = compare_feature_sets_cv(train_df)
+    pca_tbl, coef_tbl = inspect_pca_and_lasso(train_df)
 
     if save_tables:
+        xyz_tbl.to_csv(config.TABLES_DIR / "4_xyz_columns.csv", index=False)
+        cen_tbl.to_csv(config.TABLES_DIR / "4_centering_comparison.csv", index=False)
         imp_tbl.to_csv(config.TABLES_DIR / "4_imputer_comparison.csv", index=False)
         sc_tbl.to_csv(config.TABLES_DIR / "4_scaler_comparison.csv", index=False)
         fs_tbl.to_csv(config.TABLES_DIR / "4_feature_set_comparison.csv", index=False)
         coef_tbl.head(30).to_csv(config.TABLES_DIR / "4_top30_enet_lasso_features.csv", index=False)
         fold_scores = pd.concat(
-            [t.attrs["fold_scores"] for t in (imp_tbl, sc_tbl, fs_tbl)], ignore_index=True
+            [t.attrs["fold_scores"] for t in (cen_tbl, imp_tbl, sc_tbl, fs_tbl)], ignore_index=True
         )
         fold_scores.to_csv(config.TABLES_DIR / "4_cv_fold_scores.csv", index=False)
-        print("[확인된 결과] Stage 4 비교표 5종 저장 완료 (fold별 원점수 4_cv_fold_scores.csv 포함) -> reports/tables/")
+        print("[확인된 결과] Stage 4 표 7종 저장 완료 (fold별 원점수 4_cv_fold_scores.csv 포함) -> reports/tables/")
 
     return {
         "master": master,
         "train": train_df,
         "test": test_df,
+        "xyz": xyz_tbl,
+        "centering_cmp": cen_tbl,
         "imputer_cmp": imp_tbl,
         "scaler_cmp": sc_tbl,
         "feature_set_cmp": fs_tbl,

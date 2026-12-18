@@ -147,13 +147,32 @@ def clean_and_compute_frame_kinematics(ct: pd.DataFrame) -> tuple[pd.DataFrame, 
 
 
 # =====================================================================
-# [데이터: 컴바인 단독] [단계: 피처 추가] 40야드 Samozino-Morin F-V 곡선 피팅
-#   수식: v(t) = v_max * (1 - exp(-t / tau))
+# [데이터: 컴바인 단독] [단계: 피처 추가] 40야드 출발 기준점 맞추기 & Samozino-Morin F-V 곡선 피팅
+#   기준점: 최고속도에 이르기 전, 마지막으로 3 yd/s를 넘어선 시점 (두 프레임 사이를 선형 보간)
+#   - 원본 기록은 선수가 이미 움직이는 중(첫 프레임 속도 중앙값 약 0.6 yd/s)에 시작해서,
+#     "속도 0.5를 처음 넘는 프레임"은 사실상 기록이 시작된 프레임이었다. 시도마다 시작 시점이 달라 스플릿이 흔들렸다.
+#   - 그래서 스플릿은 정지 상태가 아니라 "3 yd/s를 넘은 뒤 N야드를 가는 데 걸린 시간"이다.
+#   수식: v(t) = v_max * (1 - exp(-(t - t0) / tau)),  t0 = 곡선이 0에서 출발하는 가상의 시점(함께 추정)
 #   - v_max: 이론 최고속도, tau: 가속 시상수, a0 = v_max / tau: 초기 폭발력
 #   - pmax_rel = 0.25 * v_max * a0: 단위체중당 최대 기계적 파워
 # =====================================================================
-def _fv_exp_model(t: np.ndarray, v_max: float, tau: float) -> np.ndarray:
-    return v_max * (1.0 - np.exp(-t / tau))
+FORTY_SPLITS_YD = (5, 10, 20, 30)
+
+
+def _fv_exp_model(t: np.ndarray, v_max: float, tau: float, t0: float) -> np.ndarray:
+    return v_max * (1.0 - np.exp(-np.clip(t - t0, 0.0, None) / tau))
+
+
+def _start_crossing_time(t_sec: np.ndarray, s_arr: np.ndarray, threshold: float = config.START_ALIGN_SPEED) -> float:
+    """최고속도에 이르기 전, 속도가 threshold를 마지막으로 넘어선 시점(초). 처음부터 넘어 있으면 첫 프레임."""
+    peak = int(np.argmax(s_arr))
+    below = np.flatnonzero(s_arr[: peak + 1] < threshold)
+    if len(below) == 0:
+        return float(t_sec[0])
+    i = int(below[-1])
+    if i >= peak:
+        return float("nan")
+    return float(np.interp(threshold, [s_arr[i], s_arr[i + 1]], [t_sec[i], t_sec[i + 1]]))
 
 
 def _fit_single_forty_trial(
@@ -161,74 +180,64 @@ def _fit_single_forty_trial(
     s_arr: np.ndarray,
     step_dist: np.ndarray,
 ) -> tuple[dict[str, float], np.ndarray]:
-    """단일 40야드 트라이얼에서 정밀 스플릿, F-V 파라미터, 50점 속도 곡선을 추출한다."""
+    """단일 40야드 트라이얼에서 출발 기준점을 맞춘 스플릿, F-V 파라미터, 50점 속도 곡선을 추출한다."""
     curve_grid = np.linspace(0.0, config.FORTY_CURVE_SECONDS, config.FORTY_CURVE_POINTS)
     nan_curve = np.full(config.FORTY_CURVE_POINTS, np.nan, dtype=np.float64)
-    out = {
-        "t_5yd": np.nan, "t_10yd": np.nan, "t_20yd": np.nan,
-        "t_30yd": np.nan, "t_40yd": np.nan, "fly_10_30_speed": np.nan,
-        "fv_vmax": np.nan, "fv_tau": np.nan, "fv_a0": np.nan,
+    out = {f"t_{yd}yd": np.nan for yd in FORTY_SPLITS_YD} | {
+        "fly_10_30_speed": np.nan, "fv_vmax": np.nan, "fv_tau": np.nan, "fv_a0": np.nan,
         "fv_pmax_rel": np.nan, "fv_r2": np.nan, "late_speed_retention": np.nan,
     }
 
-    onset_idx = np.flatnonzero(s_arr >= config.MOTION_ONSET_SPEED)
-    if len(onset_idx) == 0:
+    t_start = _start_crossing_time(t_sec, s_arr)
+    if not np.isfinite(t_start):
         return out, nan_curve
 
-    i0 = int(onset_idx[0])
-    t_rel = t_sec[i0:] - t_sec[i0]
-    s_rel = s_arr[i0:]
-    # onset 시점부터의 실제 (x, y) 누적거리
-    d_rel = np.cumsum(step_dist[i0:]) - step_dist[i0]
-
-    if len(t_rel) < 10 or d_rel[-1] < 20.0:
+    t_rel = t_sec - t_start
+    dist = np.cumsum(step_dist) - step_dist[0]
+    d_rel = dist - np.interp(t_start, t_sec, dist)
+    after = t_rel >= -1e-9
+    if after.sum() < 10 or d_rel[-1] < 20.0:
         return out, nan_curve
 
-    # 1) (x, y) 누적거리 기반 정밀 구간 스플릿 선형 보간
-    for yd in (5.0, 10.0, 20.0, 30.0, 40.0):
+    # 1) 기준점 이후 (x, y) 누적거리 기반 구간 스플릿 선형 보간
+    for yd in FORTY_SPLITS_YD:
         if d_rel[-1] >= yd:
-            out[f"t_{int(yd)}yd"] = float(np.interp(yd, d_rel, t_rel))
+            out[f"t_{yd}yd"] = float(np.interp(yd, d_rel, t_rel))
     if np.isfinite(out["t_10yd"]) and np.isfinite(out["t_30yd"]) and out["t_30yd"] > out["t_10yd"]:
         out["fly_10_30_speed"] = float(20.0 / (out["t_30yd"] - out["t_10yd"]))
 
     # 2) 후반 속도 유지율 (최고속도 대비 종료 전 0.5초 평균 속도 비율)
-    peak_idx = int(np.argmax(s_rel))
-    s_peak = float(s_rel[peak_idx])
-    if s_peak > 0.0 and len(s_rel) >= 6:
-        out["late_speed_retention"] = float(np.mean(s_rel[-5:]) / s_peak)
+    peak_idx = int(np.argmax(s_arr))
+    s_peak = float(s_arr[peak_idx])
+    out["late_speed_retention"] = float(np.mean(s_arr[-5:]) / s_peak)
 
-    # 3) Samozino-Morin Force-Velocity 지수 곡선 피팅 (onset -> peak 구간)
-    fit_end = max(peak_idx + 1, min(len(t_rel), 35))
-    t_fit = t_rel[:fit_end]
-    s_fit = s_rel[:fit_end]
-    if len(t_fit) >= 8:
+    # 3) Samozino-Morin Force-Velocity 지수 곡선 피팅 (기준점 -> 최고속도 구간)
+    fit = after & (np.arange(len(s_arr)) <= peak_idx)
+    if fit.sum() >= 8:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 popt, _ = curve_fit(
                     _fv_exp_model,
-                    t_fit,
-                    s_fit,
-                    p0=[max(s_peak, 8.0), 1.1],
-                    bounds=([5.0, 0.25], [13.0, 3.0]),
-                    maxfev=2000,
+                    t_rel[fit],
+                    s_arr[fit],
+                    p0=[s_peak, 1.0, 0.0],
+                    bounds=([5.0, 0.25, -1.5], [13.0, 3.0, 1.5]),
+                    maxfev=5000,
                 )
             v_max, tau = float(popt[0]), float(popt[1])
-            pred = _fv_exp_model(t_fit, v_max, tau)
-            ss_res = float(np.sum((s_fit - pred) ** 2))
-            ss_tot = float(np.sum((s_fit - np.mean(s_fit)) ** 2))
-            r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-8 else np.nan
-            a0 = v_max / tau
+            resid = s_arr[fit] - _fv_exp_model(t_rel[fit], *popt)
+            ss_tot = float(np.sum((s_arr[fit] - s_arr[fit].mean()) ** 2))
             out["fv_vmax"] = v_max
             out["fv_tau"] = tau
-            out["fv_a0"] = a0
-            out["fv_pmax_rel"] = 0.25 * v_max * a0
-            out["fv_r2"] = r2
-        except Exception:
+            out["fv_a0"] = v_max / tau
+            out["fv_pmax_rel"] = 0.25 * v_max * v_max / tau
+            out["fv_r2"] = 1.0 - float(np.sum(resid ** 2)) / ss_tot if ss_tot > 1e-8 else np.nan
+        except (RuntimeError, ValueError):
             pass
 
-    # 4) 50점 리샘플링 속도 곡선 (추후 PCA/FPCA 비교용)
-    curve = np.interp(curve_grid, t_rel, s_rel, left=s_rel[0], right=s_rel[-1])
+    # 4) 기준점부터 5초를 50점으로 리샘플링한 속도 곡선 (Stage 5 FPCA용)
+    curve = np.interp(curve_grid, t_rel, s_arr)
     return out, curve
 
 
@@ -347,6 +356,119 @@ def extract_trial_table(ply: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, 
 
 
 # =====================================================================
+# [데이터: 컴바인 단독] [단계: 선수 단위 집계] 트라이얼 -> 선수 (신뢰도 계산에서도 똑같이 쓴다)
+# =====================================================================
+def _valid_trials(trials: pd.DataFrame) -> pd.DataFrame:
+    return trials[(~trials["flag_truncated"]) & (~trials["flag_glitch"])]
+
+
+def aggregate_forty(valid_tr: pd.DataFrame) -> pd.DataFrame:
+    """40야드 시도들을 선수당 한 행으로 묶는다.
+
+    두 시도의 최솟값·최댓값은 잘못 잰 시도를 골라내기 쉬우므로, 시도마다 흔들리는 값은 평균을 쓴다.
+    """
+    f40 = valid_tr[valid_tr["drill_family"] == "SPRINT"]
+    return f40.groupby("nfl_id").agg(
+        tr40_n_attempts=("s_max", "size"),
+        tr40_smax_best=("s_max", "max"),
+        tr40_smax_mean=("s_max", "mean"),
+        tr40_smax_spread=("s_max", lambda s: float(s.max() - s.min()) if len(s) >= 2 else np.nan),
+        tr40_a_pos_mean=("a_tan_pos_max", "mean"),
+        tr40_t5yd_mean=("t_5yd", "mean"),
+        tr40_t10yd_mean=("t_10yd", "mean"),
+        tr40_t20yd_mean=("t_20yd", "mean"),
+        tr40_t30yd_mean=("t_30yd", "mean"),
+        tr40_fly10_30_best=("fly_10_30_speed", "max"),
+        tr40_fv_vmax=("fv_vmax", "mean"),
+        tr40_fv_tau=("fv_tau", "mean"),
+        tr40_fv_a0=("fv_a0", "mean"),
+        tr40_fv_pmax_rel=("fv_pmax_rel", "mean"),
+        tr40_late_retention=("late_speed_retention", "max"),
+    ).reset_index()
+
+
+def aggregate_skill(valid_tr: pd.DataFrame) -> pd.DataFrame:
+    """포지션 스킬 드릴 트라이얼들을 선수당 한 행으로 묶는다."""
+    def p90(x):
+        return float(np.nanpercentile(x.dropna(), 90)) if x.notna().any() else np.nan
+
+    skill = valid_tr[valid_tr["drill_family"] == "SKILL_DRILL"]
+    return skill.groupby("nfl_id").agg(
+        skill_n_trials=("s_max", "size"),
+        skill_smax_max=("s_max", "max"),
+        skill_smax_p90=("s_max", p90),
+        skill_smax_mean=("s_max", "mean"),
+        skill_a_pos_max=("a_tan_pos_max", "max"),
+        skill_a_pos_p90=("a_tan_pos_p95", p90),
+        skill_decel_max=("a_tan_neg_max", "max"),
+        skill_decel_p90=("a_tan_neg_p95", p90),
+        skill_a_lat_max=("a_lat_max", "max"),
+        skill_a_lat_p90=("a_lat_p95", p90),
+        skill_jerk_p95_max=("jerk_p95", "max"),
+        skill_path_eff_mean=("path_efficiency", "mean"),
+        skill_cod_frames_mean=("cod_frames", "mean"),
+        skill_turn_deg_mean=("total_turn_deg", "mean"),
+    ).reset_index()
+
+
+# =====================================================================
+# [데이터: 컴바인 단독] [단계: 검증] 트래킹 피처의 반복 신뢰도
+# =====================================================================
+def combine_feature_reliability(
+    trials: pd.DataFrame,
+    players: pd.DataFrame,
+    n_rep: int = 50,
+    seed: int = config.SEED,
+) -> pd.DataFrame:
+    """같은 선수의 시도를 반으로 나눠 피처를 두 번 만들고, 두 값이 얼마나 일치하는지 잰다 (0 = 잡음, 1 = 완전 일치).
+
+    40야드는 시도 1개씩, 스킬 드릴은 드릴 이름을 무작위로 절반씩 나눈다(모든 선수에게 같은 묶음). 포지션 평균을 뺀 상관에 Spearman-Brown 보정을 적용해
+    시도를 모두 썼을 때의 신뢰도로 바꾼다. 경기 결과는 전혀 보지 않으므로 피처 선별 기준으로 써도 타깃 누수가 없다.
+
+    players: `nfl_id`, `combine_position`, `forty`, `ten_yd_split` 열이 있는 표 (Train 선수만 넘길 것)
+    """
+    info = players.set_index("nfl_id")
+    pos = info["combine_position"]
+    valid = _valid_trials(trials)
+    valid = valid[valid["nfl_id"].isin(info.index)]
+    rng = np.random.default_rng(seed)
+
+    def within(x):
+        return x - x.groupby(pos.reindex(x.index)).transform("mean")
+
+    rows = []
+    skip = {"tr40_n_attempts", "tr40_smax_spread", "skill_n_trials"}
+    for family, agg, unit in (("SPRINT", aggregate_forty, "attempt"), ("SKILL_DRILL", aggregate_skill, "drill_name")):
+        d = valid[valid["drill_family"] == family].copy()
+        full = agg(d).set_index("nfl_id")
+        units = d[["nfl_id", unit]].drop_duplicates()
+        units = units[units.groupby("nfl_id")[unit].transform("size") >= 2]
+        acc = {c: [] for c in full.columns if c not in skip}
+        n_used = {}
+        for _ in range(n_rep):
+            if family == "SPRINT":
+                u = units.assign(u=rng.random(len(units)))
+                u["half"] = u.groupby("nfl_id")["u"].rank(method="first").astype(int) % 2
+                h = d.merge(u[["nfl_id", unit, "half"]], on=["nfl_id", unit])
+            else:  # 드릴마다 난이도가 다르므로 모든 선수에게 같은 드릴 묶음을 배정한다
+                names = rng.permutation(d[unit].unique())
+                h = d.assign(half=d[unit].map({n: i % 2 for i, n in enumerate(names)}))
+            a, b = (agg(h[h["half"] == k]).set_index("nfl_id") for k in (0, 1))
+            for c in acc:
+                z = pd.concat([a[c], b[c]], axis=1, keys=[0, 1]).dropna()
+                r = float(np.corrcoef(within(z[0]), within(z[1]))[0, 1])
+                acc[c].append(2 * r / (1 + r) if r > 0 else r)
+                n_used[c] = len(z)
+        for c, v in acc.items():
+            rows.append({
+                "feature": c, "source": "40야드" if family == "SPRINT" else "스킬 드릴", "n_players": n_used[c],
+                "reliability": round(float(np.mean(v)), 3),
+                "r_within_forty": round(float(within(full[c].dropna()).corr(within(info["forty"].dropna()))), 3),
+            })
+    return pd.DataFrame(rows).sort_values("reliability", ascending=False).reset_index(drop=True)
+
+
+# =====================================================================
 # [데이터: 컴바인 단독] [단계: 결측 구제 피처 & 도메인 물리 파생 통합]
 #   - 전통 측정치 + 체격/물리 파생 + 드래프트 전 인적 메타(나이, 컨퍼런스, 서브포지션)
 #   - 포기(결측) 선수 구제용 결측 지시자 + 전원(510/510) 스킬 드릴 운동학 집계
@@ -364,6 +486,7 @@ def build_combine_player_features(
     birth = pd.to_datetime(df["birth_date"], errors="coerce")
     draft_ref = pd.to_datetime(df["draft_year"].astype(str) + "-04-28")
     df["draft_age"] = (draft_ref - birth).dt.days / 365.25
+    # 주의: sub_position은 NFL 등록 포지션(드래프트 이후 정보)에서 만든다. 분석·진단에만 쓰고 예측 입력 X에는 넣지 않는다
     df["sub_position"] = df["nfl_position"].map(config.SUB_POSITION_MAP).fillna(df["combine_position"])
     df["is_power5"] = df["college_conference"].isin(config.POWER5_CONFERENCES).astype(np.int8)
 
@@ -392,52 +515,17 @@ def build_combine_player_features(
         df[f"miss_{col}"] = df[col].isna().astype(np.int8)
 
     # 유효 트라이얼(잘림·글리치 제외)
-    valid_tr = trials[(~trials["flag_truncated"]) & (~trials["flag_glitch"])].copy()
+    valid_tr = _valid_trials(trials).copy()
 
-    # 4) 40야드 트래킹 집계 (최고 시도 + 평균 + F-V 파라미터 + 시도 일관성)
-    f40 = valid_tr[valid_tr["drill_family"] == "SPRINT"]
-    f40_agg = f40.groupby("nfl_id").agg(
-        tr40_n_attempts=("s_max", "size"),
-        tr40_smax_best=("s_max", "max"),
-        tr40_smax_mean=("s_max", "mean"),
-        tr40_smax_spread=("s_max", lambda s: float(s.max() - s.min()) if len(s) >= 2 else np.nan),
-        tr40_a_pos_best=("a_tan_pos_max", "max"),
-        tr40_t5yd_best=("t_5yd", "min"),
-        tr40_t10yd_best=("t_10yd", "min"),
-        tr40_t20yd_best=("t_20yd", "min"),
-        tr40_t40yd_best=("t_40yd", "min"),
-        tr40_fly10_30_best=("fly_10_30_speed", "max"),
-        tr40_fv_vmax=("fv_vmax", "max"),
-        tr40_fv_tau=("fv_tau", "min"),
-        tr40_fv_a0=("fv_a0", "max"),
-        tr40_fv_pmax_rel=("fv_pmax_rel", "max"),
-        tr40_late_retention=("late_speed_retention", "max"),
-    )
-    df = df.merge(f40_agg, on="nfl_id", how="left")
+    # 4) 40야드 트래킹 집계 (최고속도는 최고 시도, 흔들리는 스플릿·가속 지표는 시도 평균)
+    df = df.merge(aggregate_forty(valid_tr), on="nfl_id", how="left")
     # SI 단위(Watts) 이론 최대 스프린트 파워: 0.25 * m(kg) * v_max(m/s) * a0(m/s^2)
     df["tr40_fv_pmax_abs_w"] = (
         df["tr40_fv_pmax_rel"] * (df["combine_weight"] * 0.45359237) * (0.9144 ** 2)
     )
 
-    # 5) 포지션 스킬 드릴 집계 (포기/불참 선수 구제의 핵심 무기! 510명 중 거의 전원 보유)
-    skill = valid_tr[valid_tr["drill_family"] == "SKILL_DRILL"]
-    skill_agg = skill.groupby("nfl_id").agg(
-        skill_n_trials=("s_max", "size"),
-        skill_smax_max=("s_max", "max"),
-        skill_smax_p90=("s_max", lambda x: float(np.nanpercentile(x, 90))),
-        skill_smax_mean=("s_max", "mean"),
-        skill_a_pos_max=("a_tan_pos_max", "max"),
-        skill_a_pos_p90=("a_tan_pos_p95", lambda x: float(np.nanpercentile(x.dropna(), 90)) if x.notna().any() else np.nan),
-        skill_decel_max=("a_tan_neg_max", "max"),
-        skill_decel_p90=("a_tan_neg_p95", lambda x: float(np.nanpercentile(x.dropna(), 90)) if x.notna().any() else np.nan),
-        skill_a_lat_max=("a_lat_max", "max"),
-        skill_a_lat_p90=("a_lat_p95", lambda x: float(np.nanpercentile(x.dropna(), 90)) if x.notna().any() else np.nan),
-        skill_jerk_p95_max=("jerk_p95", "max"),
-        skill_path_eff_mean=("path_efficiency", "mean"),
-        skill_cod_frames_mean=("cod_frames", "mean"),
-        skill_turn_deg_mean=("total_turn_deg", "mean"),
-    )
-    df = df.merge(skill_agg, on="nfl_id", how="left")
+    # 5) 포지션 스킬 드릴 집계 (포기/불참 선수 구제용, 510명 중 거의 전원 보유)
+    df = df.merge(aggregate_skill(valid_tr), on="nfl_id", how="left")
 
     # 6) 전체 컴바인 트래킹 통합 피크 (510/510 전원 100% 결측 0% 보장 안전망)
     any_agg = valid_tr.groupby("nfl_id").agg(
@@ -449,19 +537,51 @@ def build_combine_player_features(
     )
     df = df.merge(any_agg, on="nfl_id", how="left")
 
-    # 검증: 10야드 스플릿 상관 및 포기 선수 구제 커버리지
-    corr_10yd = df["ten_yd_split"].corr(df["tr40_t10yd_best"])
-    corr_40yd = df["forty"].corr(df["tr40_t40yd_best"])
+    # 검증: 공식 스톱워치 기록과의 포지션 내 상관 및 포기 선수 구제 커버리지
+    cen = df[["ten_yd_split", "forty", "tr40_t10yd_mean", "tr40_t30yd_mean", "tr40_fv_vmax"]]
+    cen = cen - cen.groupby(df["combine_position"]).transform("mean")
+    corr_10yd = cen["ten_yd_split"].corr(cen["tr40_t10yd_mean"])
+    corr_30yd = cen["forty"].corr(cen["tr40_t30yd_mean"])
+    corr_vmax = cen["forty"].corr(cen["tr40_fv_vmax"])
     skip_all7 = df[df["n_missing_drills"] == 7]
     rescued_pct = skip_all7["comb_any_smax_max"].notna().mean() * 100.0
 
     print(
         f"[확인된 결과] 선수 피처 생성 완료: shape={df.shape} | "
-        f"(x,y) 재계산 t_10yd vs 공식 ten_yd_split r={corr_10yd:.3f}, "
-        f"t_40yd vs 공식 forty r={corr_40yd:.3f} | "
+        f"공식 기록과의 포지션 내 r: 10야드={corr_10yd:.2f}, 30야드 vs forty={corr_30yd:.2f}, "
+        f"F-V 최고속도 vs forty={corr_vmax:.2f} | "
         f"7개 드릴 전부 포기({len(skip_all7)}명) 트래킹 구제율={rescued_pct:.1f}%"
     )
     return df
+
+
+def mark_core_tracking(reliability: pd.DataFrame, players: pd.DataFrame) -> pd.DataFrame:
+    """신뢰도 표에 핵심 피처 여부(`core`)와 이유를 붙인다. 경기 결과를 보지 않는 규칙이다.
+
+    1) 신뢰도 0.5 미만은 뺀다. 2) 신뢰도가 높은 순서로 보면서, 공식 40야드나 이미 고른 피처와
+    포지션 내 상관이 0.8 이상이면 같은 정보로 보고 뺀다.
+    """
+    cols = ["forty"] + list(reliability["feature"])
+    cen = players[cols] - players.groupby("combine_position")[cols].transform("mean")
+    corr = cen.corr().abs()
+    chosen, why = ["forty"], []
+    for f, rel in zip(reliability["feature"], reliability["reliability"]):
+        dup = [c for c in chosen if corr.loc[f, c] >= config.CORE_MAX_CORR]
+        if rel < config.CORE_MIN_RELIABILITY:
+            why.append("신뢰도 부족")
+        elif dup:
+            why.append(f"{dup[0]}와 겹침 (|r|={corr.loc[f, dup[0]]:.2f})")
+        else:
+            chosen.append(f)
+            why.append("핵심")
+    return reliability.assign(core=[w == "핵심" for w in why], reason=why)
+
+
+def train_players_only(df: pd.DataFrame) -> pd.DataFrame:
+    """고정 Test 명단(`test_ids.csv`)이 있으면 그 선수들을 뺀다. 명단을 만들기 전이면 그대로 돌려준다."""
+    if not config.TEST_IDS_PATH.exists():
+        return df
+    return df[~df["nfl_id"].isin(pd.read_csv(config.TEST_IDS_PATH)["nfl_id"])]
 
 
 def run_combine_fe(save: bool = True) -> dict[str, pd.DataFrame]:
@@ -471,12 +591,15 @@ def run_combine_fe(save: bool = True) -> dict[str, pd.DataFrame]:
     ply, _ = clean_and_compute_frame_kinematics(ct)
     trials, flags, curves = extract_trial_table(ply)
     player_fe = build_combine_player_features(cr, pl, trials)
+    train_fe = train_players_only(player_fe)
+    reliability = mark_core_tracking(combine_feature_reliability(trials, train_fe), train_fe)
 
     if save:
         trials.to_parquet(config.PROCESSED_FILES["combine_trials"], index=False)
         flags.to_parquet(config.PROCESSED_FILES["combine_trial_flags"], index=False)
         curves.to_parquet(config.PROCESSED_FILES["combine_forty_curves"], index=False)
         player_fe.to_parquet(config.PROCESSED_FILES["combine_player_features"], index=False)
+        reliability.to_csv(config.TABLES_DIR / "2_feature_reliability.csv", index=False)
         print("[확인된 결과] Stage 2 Parquet 4종 저장 완료 -> data/processed/")
 
     return {
@@ -484,6 +607,7 @@ def run_combine_fe(save: bool = True) -> dict[str, pd.DataFrame]:
         "flags": flags,
         "curves": curves,
         "player_features": player_fe,
+        "reliability": reliability,
     }
 
 
